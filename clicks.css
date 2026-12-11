@@ -1,0 +1,273 @@
+.clicks-panel {
+  display: grid;
+  gap: 16px;
+}
+
+.clicks-panel .alert {
+  margin-bottom: 0;
+}
+
+/* 顶部紧凑状态与总控条 */
+.clicks-status-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 18px 22px;
+}
+
+.clicks-status-info {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 360px;
+}
+
+.clicks-status-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.clicks-status-title-row h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.clicks-status-pills {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.clicks-side-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 0.83rem;
+  color: var(--text);
+}
+
+.clicks-side-chip.active {
+  border-color: #cde5d6;
+  background: #f2fbf5;
+  color: #1f6a3b;
+}
+
+.clicks-side-chip.paused {
+  border-color: #eee1ba;
+  background: #fff8e7;
+  color: #8b733c;
+}
+
+.clicks-side-chip span {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.clicks-side-chip.active span {
+  color: #2f7d4c;
+}
+
+.clicks-status-meta {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.clicks-status-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.clicks-saved-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 22px;
+  border-top: 1px solid #ebecf1;
+  background: var(--surface);
+  font-size: 0.82rem;
+  color: var(--text);
+}
+
+/* 双栏对称控制台 */
+.clicks-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: stretch;
+}
+
+@media (max-width: 860px) {
+  .clicks-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.clicks-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.clicks-card .panel-heading {
+  padding: 16px 22px;
+}
+
+.clicks-card-body {
+  padding: 20px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  flex: 1;
+}
+
+/* 分段选择器（左键 3 模式 / 右键主副手） */
+.clicks-segmented {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 8px;
+  background: #eff0f5;
+  border: 1px solid #e3e4ec;
+}
+
+.clicks-seg-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: transparent;
+  color: #5c6075;
+  font-size: 0.84rem;
+  font-weight: 550;
+  transition: background 0.15s, color 0.15s, box-shadow 0.15s;
+  white-space: nowrap;
+}
+
+.clicks-seg-btn:hover {
+  color: #262937;
+}
+
+.clicks-seg-btn.selected {
+  background: #ffffff;
+  color: #1a1c2a;
+  font-weight: 650;
+  box-shadow: 0 1px 3px rgba(26, 28, 42, 0.08);
+}
+
+.clicks-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #22a055;
+  flex-shrink: 0;
+}
+
+/* 模式说明条：左右同高不跳动 */
+.clicks-mode-desc {
+  padding: 10px 13px;
+  border-radius: 7px;
+  background: var(--surface);
+  border: 1px solid #eceef4;
+  font-size: 0.82rem;
+  line-height: 1.55;
+  color: #5a5e72;
+  min-height: 62px;
+  display: flex;
+  align-items: center;
+}
+
+/* 间隔输入 + 主启动按钮 同行齐平 */
+.clicks-launch-row {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.clicks-interval-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  min-height: 42px;
+  border: 1px solid #d6d7e0;
+  border-radius: 7px;
+  background: #ffffff;
+  flex: 1 1 170px;
+}
+
+.clicks-interval-box:focus-within {
+  outline: 2px solid #9ea2bc;
+  border-color: transparent;
+}
+
+.clicks-interval-box > span {
+  font-size: 0.82rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.clicks-interval-box input {
+  width: 68px;
+  padding: 6px 2px;
+  border: 0;
+  background: transparent;
+  text-align: center;
+  font-family: 'Consolas', 'SFMono-Regular', monospace;
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.clicks-interval-box input:focus {
+  outline: none;
+}
+
+.clicks-interval-sec {
+  margin-left: auto;
+  font-size: 0.78rem;
+  color: #8a8d9e;
+  white-space: nowrap;
+}
+
+.clicks-launch-btn {
+  flex: 1 1 140px;
+}
+
+/* 底部等宽双按钮（单次 / 停止） */
+.clicks-footer-actions {
+  margin-top: auto;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  padding-top: 4px;
+  border-top: 1px solid #f0f1f6;
+}
+
+.clicks-footer-actions .button {
+  width: 100%;
+}
+
+.clicks-card-hint {
+  font-size: 0.78rem;
+  color: var(--muted);
+  line-height: 1.5;
+}

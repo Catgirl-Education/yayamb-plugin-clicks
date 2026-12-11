@@ -5,8 +5,6 @@ import { manifest } from './manifest.js';
 import {
   clickActionRequestSchema,
   normalizePlatformConfig,
-  parseClickCommandParts,
-  parseClickTextCommand,
   type ClickActionRequest,
   type ClickActionResult,
   type ClickStatusApiResponse,
@@ -16,14 +14,6 @@ import {
 
 const botIdSchema = z.string().uuid('无效的 Bot ID');
 
-const textCommandBodySchema = z.union([
-  z.object({ text: z.string().trim().min(1, '请输入指令').max(256) }),
-  z.object({
-    command: z.string().trim().min(1, '请输入指令名').max(32),
-    args: z.array(z.string().trim().max(32)).max(8).default([]),
-  }),
-]);
-
 const BUSY_RE = /正忙|正在执行动作|背包正在操作/;
 const OFFLINE_RE = /未运行|尚未在线|尚未连接|未连接|已断开|尚未就绪|控制连接尚未建立|进程已退出/;
 
@@ -31,7 +21,6 @@ export type ClicksApiService = {
   getSettings: () => Promise<ClicksPlatformConfig>;
   getStatus: (botId: string) => Promise<ClickStatusApiResponse>;
   executeAction: (botId: string, request: ClickActionRequest) => Promise<ClickActionResult>;
-  executeCommand: (botId: string, text: string) => Promise<ClickActionResult>;
 };
 
 function fail(message: string, statusCode: number, apiCode?: string): Error {
@@ -168,25 +157,7 @@ function createClicksService(api: PluginApi): ClicksApiService {
     }
   }
 
-  async function executeCommand(botId: string, text: string): Promise<ClickActionResult> {
-    const parsed = parseClickTextCommand(text);
-    if (!parsed.ok) throw fail(parsed.message, 400, 'INVALID_REQUEST');
-    return executeAction(botId, parsed.request);
-  }
-
-  return { getSettings, getStatus, executeAction, executeCommand };
-}
-
-function parseCommandBody(body: unknown): ClickActionRequest {
-  const parsedBody = textCommandBodySchema.parse(body ?? {});
-  const parsed =
-    'text' in parsedBody
-      ? parseClickTextCommand(parsedBody.text)
-      : parseClickCommandParts(parsedBody.command, parsedBody.args);
-  if (!parsed.ok) {
-    throw fail(parsed.message, 400, 'INVALID_REQUEST');
-  }
-  return parsed.request;
+  return { getSettings, getStatus, executeAction };
 }
 
 export async function registerClicksRoutes(api: PluginApi) {
@@ -205,13 +176,6 @@ export async function registerClicksRoutes(api: PluginApi) {
     const action = clickActionRequestSchema.parse(req.body ?? {});
     return service.executeAction(botId, action);
   });
-
-  api.app.post<{ Params: { botId: string } }>('/api/plugins/clicks/:botId/command', async (req) => {
-    const botId = botIdSchema.parse(req.params.botId);
-    await api.authorizeBot(botId, requireRequestUser(req));
-    const action = parseCommandBody(req.body);
-    return service.executeAction(botId, action);
-  });
 }
 
 export async function registerClicksV1Routes(api: PluginApi) {
@@ -228,14 +192,6 @@ export async function registerClicksV1Routes(api: PluginApi) {
     const botId = botIdSchema.parse(req.params.botId);
     await api.authorizeBot(botId, requireRequestUser(req));
     const action = clickActionRequestSchema.parse(req.body ?? {});
-    const data = await service.executeAction(botId, action);
-    return { ok: true, data };
-  });
-
-  api.app.post<{ Params: { botId: string } }>('/:botId/command', async (req) => {
-    const botId = botIdSchema.parse(req.params.botId);
-    await api.authorizeBot(botId, requireRequestUser(req));
-    const action = parseCommandBody(req.body);
     const data = await service.executeAction(botId, action);
     return { ok: true, data };
   });

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Activity,
   Crosshair,
   Hand,
   MousePointerClick,
@@ -10,7 +9,6 @@ import {
   Shield,
   Square,
   Sword,
-  Terminal,
   XCircle,
 } from 'lucide-react';
 import type { BotWebContext, PluginSettingsContext, WebPlugin } from '../web';
@@ -19,6 +17,7 @@ import {
   DEFAULT_ARMOR_STAND_INTERVAL,
   DEFAULT_CLICK_INTERVAL,
   DEFAULT_CLICK_REACH,
+  DEFAULT_MONSTER_INTERVAL,
   MAX_CLICK_INTERVAL,
   MIN_CLICK_INTERVAL,
   formatActionLabel,
@@ -27,6 +26,9 @@ import {
   type ClickActionResult,
   type ClickStatusApiResponse,
 } from './shared';
+import './clicks.css';
+
+type LeftModeKey = 'interval' | 'armorstand' | 'monster';
 
 async function clicksFetch<T>(
   path: string,
@@ -49,7 +51,7 @@ async function clicksFetch<T>(
 }
 
 function formatSeconds(ticks: number): string {
-  if (!Number.isFinite(ticks) || ticks < 1) return '—';
+  if (!Number.isFinite(ticks) || ticks < 1) return '无效';
   const sec = ticks / 20;
   return sec >= 10 ? `${sec.toFixed(1)} 秒` : `${sec.toFixed(2)} 秒`;
 }
@@ -70,11 +72,14 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
-  const [attackInterval, setAttackInterval] = useState(String(DEFAULT_CLICK_INTERVAL));
-  const [armorStandInterval, setArmorStandInterval] = useState(String(DEFAULT_ARMOR_STAND_INTERVAL));
-  const [useInterval, setUseInterval] = useState(String(DEFAULT_CLICK_INTERVAL));
+  const [leftMode, setLeftMode] = useState<LeftModeKey>('interval');
+  const [leftIntervals, setLeftIntervals] = useState<Record<LeftModeKey, string>>({
+    interval: String(DEFAULT_CLICK_INTERVAL),
+    armorstand: String(DEFAULT_ARMOR_STAND_INTERVAL),
+    monster: String(DEFAULT_MONSTER_INTERVAL),
+  });
   const [useOffhand, setUseOffhand] = useState(false);
-  const [commandText, setCommandText] = useState('');
+  const [useInterval, setUseInterval] = useState(String(DEFAULT_CLICK_INTERVAL));
   const initializedDefaultsRef = useRef(false);
 
   const botOnline = bot.state.status === 'online' && Boolean(system?.runnerConnected);
@@ -92,7 +97,7 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
         if (!initializedDefaultsRef.current && res.config?.defaultInterval) {
           initializedDefaultsRef.current = true;
           const def = String(res.config.defaultInterval);
-          setAttackInterval(def);
+          setLeftIntervals((prev) => ({ ...prev, interval: def }));
           setUseInterval(def);
         }
       } catch (err) {
@@ -150,48 +155,87 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
     }
   }
 
-  async function runTextCommand() {
-    const trimmed = commandText.trim();
-    if (!trimmed) return;
-    setSubmitting(true);
-    setError('');
-    try {
-      const res = await clicksFetch<ClickActionResult>(`/${bot.id}/command`, 'POST', {
-        text: trimmed,
-      });
-      setData((prev) => ({
-        online: true,
-        busy: res.status.pausedByBusy,
-        status: res.status,
-        config: prev?.config ?? {
-          reach: res.status.reach,
-          defaultInterval: DEFAULT_CLICK_INTERVAL,
-        },
-      }));
-      if (res.ok) {
-        setNotice(res.message);
-        setCommandText('');
-      } else {
-        setError(res.message);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '指令执行失败');
-    } finally {
-      setSubmitting(false);
+  const status = data?.status ?? null;
+  const reach = status?.reach ?? data?.config?.reach ?? DEFAULT_CLICK_REACH;
+
+  const activeLeftMode: LeftModeKey | null = status?.attack
+    ? status.attack.target === 'armorstand'
+      ? 'armorstand'
+      : status.attack.target === 'monster'
+        ? 'monster'
+        : 'interval'
+    : null;
+
+  const leftFallback =
+    leftMode === 'monster'
+      ? DEFAULT_MONSTER_INTERVAL
+      : leftMode === 'armorstand'
+        ? DEFAULT_ARMOR_STAND_INTERVAL
+        : (data?.config?.defaultInterval ?? DEFAULT_CLICK_INTERVAL);
+  const currentLeftRaw = leftIntervals[leftMode];
+  const parsedLeftInterval = parseIntervalInput(currentLeftRaw, leftFallback);
+  const parsedUseInterval = parseIntervalInput(
+    useInterval,
+    data?.config?.defaultInterval ?? DEFAULT_CLICK_INTERVAL,
+  );
+
+  const leftModeMeta: Record<LeftModeKey, { label: string; launchText: string; desc: string }> = {
+    interval: {
+      label: '普通周期',
+      launchText: '启动周期左键',
+      desc: `按当前准星每隔设定 tick 攻击 ${reach} 格内实体（含玩家），对着方块或空气仅挥手不挖掘；可与周期右键同时运行。`,
+    },
+    armorstand: {
+      label: '盔甲架',
+      launchText: '启动盔甲架模式',
+      desc: `自动瞄准并攻击 ${reach} 格内最近盔甲架（忽略遮挡）；无盔甲架时主手右键最近可见音符盒一次，开启独立右键期间自动暂停。`,
+    },
+    monster: {
+      label: '怪物模式',
+      launchText: '启动怪物模式',
+      desc: `先单次瞄准 ${reach} 格内最近敌对生物，之后按设定间隔攻击准星内怪物（忽略方块遮挡、不移动、不打玩家），开启独立右键期间自动暂停。`,
+    },
+  };
+
+  function handleLaunchLeft() {
+    if (parsedLeftInterval === null) return;
+    if (leftMode === 'interval') {
+      void runAction({ action: 'attack_interval', interval: parsedLeftInterval });
+    } else if (leftMode === 'armorstand') {
+      void runAction({ action: 'attack_armorstand', interval: parsedLeftInterval });
+    } else {
+      void runAction({ action: 'attack_monster', interval: parsedLeftInterval });
     }
   }
 
-  const status = data?.status ?? null;
-  const reach = status?.reach ?? data?.config?.reach ?? DEFAULT_CLICK_REACH;
-  const parsedAttackInterval = parseIntervalInput(attackInterval, DEFAULT_CLICK_INTERVAL);
-  const parsedArmorInterval = parseIntervalInput(armorStandInterval, DEFAULT_ARMOR_STAND_INTERVAL);
-  const parsedUseInterval = parseIntervalInput(useInterval, DEFAULT_CLICK_INTERVAL);
+  function handleLaunchUse() {
+    if (parsedUseInterval === null) return;
+    void runAction({
+      action: 'use_interval',
+      interval: parsedUseInterval,
+      offhand: useOffhand,
+    });
+  }
+
+  const overallBadge = !botOnline
+    ? { text: 'Bot 离线', cls: 'muted' }
+    : !status
+      ? { text: loading ? '同步中…' : '未同步', cls: 'muted' }
+      : status.paused
+        ? { text: '已让路暂停', cls: 'accent' }
+        : status.active
+          ? { text: '运行中', cls: 'ok' }
+          : status.hasStoppedPlan
+            ? { text: '已暂停（可续上）', cls: 'accent' }
+            : { text: '空闲', cls: 'muted' };
+
+  const canResume = Boolean(!status?.active && status?.hasStoppedPlan);
 
   return (
-    <div style={{ display: 'grid', gap: 16 }}>
+    <div className="clicks-panel">
       {liteMode && (
         <div className="alert warning">
-          当前 Bot 已开启「轻量挂机模式」（无地形与射线能力），无法使用左右键插件。请在「Bot 设置」中关闭轻量挂机模式并重启 Bot。
+          当前 Bot 已开启「轻量挂机模式」（缺少地形与射线能力），无法使用左右键插件。请在「Bot 设置」中关闭轻量挂机模式并重启 Bot。
         </div>
       )}
 
@@ -209,153 +253,69 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
 
       {error && <div className="alert error">{error}</div>}
       {notice && !error && (
-        <div
-          style={{
-            padding: '10px 14px',
-            borderRadius: 8,
-            border: '1px solid #cce6d5',
-            background: '#f2fbf5',
-            color: '#1f6a3b',
-            fontSize: '0.9rem',
-          }}
-          role="status"
-        >
+        <div className="alert success" role="status">
           {notice}
         </div>
       )}
 
-      {/* 操作状态与总控 */}
+      {/* 顶部紧凑操作状态与总控栏 */}
       <section className="panel">
-        <div className="panel-heading">
-          <div>
-            <h2>操作状态</h2>
-            <p className="muted" style={{ margin: '4px 0 0' }}>
-              交互距离：{reach} 格 · 同一 tick 冲突时右键优先 · 控制后端失联后自动停止且不会自动续点
-            </p>
-          </div>
-          <div className="actions">
-            <button
-              type="button"
-              className="button secondary"
-              disabled={loading || submitting}
-              onClick={() => void refreshStatus(false)}
-            >
-              <RefreshCw size={15} />
-              刷新状态
-            </button>
-          </div>
-        </div>
-        <div className="panel-body" style={{ display: 'grid', gap: 14 }}>
-          <div className="stats three" style={{ margin: 0 }}>
-            <div className="stat">
-              <div>
-                左键状态
-                <Sword size={17} />
-              </div>
-              <strong className="text-value">
-                {status ? formatActionLabel(status.attack) : loading ? '读取中…' : '未连接'}
-              </strong>
-              <small>
-                {status?.attackPausedByUse
-                  ? '独立右键开启期间已自动暂停'
-                  : status?.attack?.target === 'armorstand'
-                    ? status.attack.noteTriggered
-                      ? '已触发音符盒，等待盔甲架出现'
-                      : '监测范围内盔甲架与音符盒'
-                    : status?.attack?.target === 'monster'
-                      ? status.attack.located
-                        ? '已定向锁定，每 10 tick 攻击'
-                        : '正在定位最近怪物…'
-                      : '仅攻击实体，不发挖掘包'}
-              </small>
+        <div className="clicks-status-head">
+          <div className="clicks-status-info">
+            <div className="clicks-status-title-row">
+              <h2>操作状态</h2>
+              <span className={`pill ${overallBadge.cls}`}>{overallBadge.text}</span>
+              <span className="pill">交互距离 {reach} 格</span>
             </div>
-            <div className="stat">
-              <div>
-                右键状态
-                <Hand size={17} />
+            <div className="clicks-status-pills">
+              <div
+                className={`clicks-side-chip ${
+                  status?.attack ? (status.attackPausedByUse ? 'paused' : 'active') : ''
+                }`}
+              >
+                <Sword size={14} />
+                <span>左键</span>
+                <strong>
+                  {status ? formatActionLabel(status.attack) : loading ? '读取中…' : '—'}
+                </strong>
+                {status?.attackPausedByUse && <span>（右键优先暂停中）</span>}
+                {status?.attack?.target === 'armorstand' && status.attack.noteTriggered && (
+                  <span>（已点音符盒）</span>
+                )}
               </div>
-              <strong className="text-value">
-                {status ? formatActionLabel(status.use) : loading ? '读取中…' : '未连接'}
-              </strong>
-              <small>支持主手 / 副手，空手可触发音符盒</small>
-            </div>
-            <div className="stat">
-              <div>
-                总体运行
-                <Activity size={17} />
+              <div className={`clicks-side-chip ${status?.use ? 'active' : ''}`}>
+                <Hand size={14} />
+                <span>右键</span>
+                <strong>
+                  {status ? formatActionLabel(status.use) : loading ? '读取中…' : '—'}
+                </strong>
               </div>
-              <strong className="text-value">
-                {!botOnline
-                  ? 'Bot 离线'
-                  : !status
-                    ? '未同步'
-                    : status.paused
-                      ? '已让路暂停'
-                      : status.active
-                        ? '运行中'
-                        : status.hasStoppedPlan
-                          ? '已暂停（可续上）'
-                          : '空闲'}
-              </strong>
-              <small>{status?.reason || status?.summary || '等待操作指令'}</small>
             </div>
+            {status?.reason && <div className="clicks-status-meta">{status.reason}</div>}
           </div>
 
-          {status?.stoppedPlan && (
-            <div
-              style={{
-                padding: '10px 12px',
-                borderRadius: 8,
-                border: '1px solid var(--line)',
-                background: 'var(--surface)',
-                fontSize: '0.86rem',
-                color: 'var(--text)',
-              }}
-            >
-              <strong>已保留暂停动作：</strong>
-              {status.stoppedPlan.attack && (
-                <span>
-                  左键（
-                  {status.stoppedPlan.attack.target === 'armorstand'
-                    ? `盔甲架 ${status.stoppedPlan.attack.interval} tick`
-                    : status.stoppedPlan.attack.target === 'monster'
-                      ? '怪物模式 10 tick'
-                      : `周期 ${status.stoppedPlan.attack.interval} tick`}
-                  ）{' '}
-                </span>
-              )}
-              {status.stoppedPlan.use && (
-                <span>
-                  右键（周期 {status.stoppedPlan.use.interval} tick
-                  {status.stoppedPlan.use.offhand ? ' · 副手' : ''}）{' '}
-                </span>
-              )}
-              <span className="muted">
-                · 位置：{status.stoppedPlan.dimension} ({status.stoppedPlan.x.toFixed(1)},{' '}
-                {status.stoppedPlan.y.toFixed(1)}, {status.stoppedPlan.z.toFixed(1)})
-              </span>
-            </div>
-          )}
-
-          <div className="actions" style={{ flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              className="button secondary"
-              disabled={!canOperate || !status?.active}
-              onClick={() => void runAction({ action: 'pause' })}
-            >
-              <Pause size={15} />
-              暂停操作
-            </button>
-            <button
-              type="button"
-              className="button"
-              disabled={!canOperate || !status?.hasStoppedPlan}
-              onClick={() => void runAction({ action: 'resume' })}
-            >
-              <Play size={15} />
-              续上操作
-            </button>
+          <div className="clicks-status-controls">
+            {status?.active ? (
+              <button
+                type="button"
+                className="button secondary"
+                disabled={!canOperate}
+                onClick={() => void runAction({ action: 'pause' })}
+              >
+                <Pause size={15} />
+                暂停操作
+              </button>
+            ) : (
+              <button
+                type="button"
+                className={canResume ? 'button' : 'button secondary'}
+                disabled={!canOperate || !canResume}
+                onClick={() => void runAction({ action: 'resume' })}
+              >
+                <Play size={15} />
+                {canResume ? '续上操作' : '暂停操作'}
+              </button>
+            )}
             <button
               type="button"
               className="button secondary"
@@ -365,58 +325,124 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
               <XCircle size={15} />
               取消操作
             </button>
+            <button
+              type="button"
+              className="button secondary"
+              title="刷新操作状态"
+              disabled={loading || submitting}
+              onClick={() => void refreshStatus(false)}
+            >
+              <RefreshCw size={15} />
+              刷新
+            </button>
           </div>
         </div>
+
+        {status?.stoppedPlan && (
+          <div className="clicks-saved-bar">
+            <div>
+              <strong>已保留暂停动作：</strong>
+              {status.stoppedPlan.attack && (
+                <span>
+                  左键（
+                  {status.stoppedPlan.attack.target === 'armorstand'
+                    ? `盔甲架 ${status.stoppedPlan.attack.interval} tick`
+                    : status.stoppedPlan.attack.target === 'monster'
+                      ? `怪物模式 ${status.stoppedPlan.attack.interval} tick`
+                      : `周期 ${status.stoppedPlan.attack.interval} tick`}
+                  ）{' '}
+                </span>
+              )}
+              {status.stoppedPlan.use && (
+                <span>
+                  右键（周期 {status.stoppedPlan.use.interval} tick
+                  {status.stoppedPlan.use.offhand ? ' · 副手' : ''}）
+                </span>
+              )}
+            </div>
+            <span className="muted-text">
+              暂停点：{status.stoppedPlan.dimension} ({status.stoppedPlan.x.toFixed(1)},{' '}
+              {status.stoppedPlan.y.toFixed(1)}, {status.stoppedPlan.z.toFixed(1)})
+            </span>
+          </div>
+        )}
       </section>
 
-      {/* 左键 / 右键 分区控制 */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))',
-          gap: 16,
-        }}
-      >
+      {/* 双栏对称控制台 */}
+      <div className="clicks-grid">
         {/* 左键控制 */}
-        <section className="panel">
+        <section className="panel clicks-card">
           <div className="panel-heading">
             <div>
               <h2>
-                <Sword size={17} style={{ verticalAlign: '-3px', marginRight: 6 }} />
-                左键控制（仅主手）
+                <Sword size={17} />
+                左键控制
               </h2>
-              <p className="muted" style={{ margin: '4px 0 0' }}>
-                三种周期左键模式互斥替换；普通周期左键可与周期右键同时运行。
-              </p>
+              <p>仅主手 · 三种周期模式互斥替换</p>
             </div>
+            <span className={`pill ${status?.attack ? (status.attackPausedByUse ? 'accent' : 'ok') : 'muted'}`}>
+              {status?.attack ? formatActionLabel(status.attack, true) : '未运行'}
+            </span>
           </div>
-          <div className="panel-body config-form">
-            <label>
-              周期左键间隔（1–1200 tick，当前 ≈{' '}
-              {parsedAttackInterval ? formatSeconds(parsedAttackInterval) : '无效'}）
-              <input
-                type="number"
-                min={MIN_CLICK_INTERVAL}
-                max={MAX_CLICK_INTERVAL}
-                step={1}
-                value={attackInterval}
-                onChange={(e) => setAttackInterval(e.target.value)}
-              />
-            </label>
-            <div className="actions" style={{ gap: 6, flexWrap: 'wrap' }}>
-              {[10, 20, 40, 100].map((v) => (
+
+          <div className="clicks-card-body">
+            <div className="clicks-segmented" role="tablist" aria-label="左键模式">
+              {(
+                [
+                  { key: 'interval', label: '普通周期', icon: Play },
+                  { key: 'armorstand', label: '盔甲架', icon: Shield },
+                  { key: 'monster', label: '怪物模式', icon: Crosshair },
+                ] as const
+              ).map(({ key, label, icon: Icon }) => (
                 <button
-                  key={v}
+                  key={key}
                   type="button"
-                  className="button secondary"
-                  style={{ padding: '4px 10px', fontSize: '0.8rem' }}
-                  onClick={() => setAttackInterval(String(v))}
+                  role="tab"
+                  aria-selected={leftMode === key}
+                  className={`clicks-seg-btn ${leftMode === key ? 'selected' : ''}`}
+                  onClick={() => setLeftMode(key)}
                 >
-                  {v} tick
+                  <Icon size={14} />
+                  {label}
+                  {activeLeftMode === key && <i className="clicks-live-dot" title="当前运行中" />}
                 </button>
               ))}
             </div>
-            <div className="actions" style={{ flexWrap: 'wrap' }}>
+
+            <div className="clicks-mode-desc">{leftModeMeta[leftMode].desc}</div>
+
+            <div className="clicks-launch-row">
+              <label className="clicks-interval-box">
+                <span>间隔</span>
+                <input
+                  type="number"
+                  aria-label="左键周期间隔（tick）"
+                  min={MIN_CLICK_INTERVAL}
+                  max={MAX_CLICK_INTERVAL}
+                  step={1}
+                  value={currentLeftRaw}
+                  onChange={(e) =>
+                    setLeftIntervals((prev) => ({ ...prev, [leftMode]: e.target.value }))
+                  }
+                />
+                <span>tick</span>
+                <span className="clicks-interval-sec">
+                  ≈ {parsedLeftInterval ? formatSeconds(parsedLeftInterval) : '无效'}
+                </span>
+              </label>
+
+              <button
+                type="button"
+                className="button clicks-launch-btn"
+                disabled={!canOperate || parsedLeftInterval === null}
+                onClick={handleLaunchLeft}
+              >
+                <Play size={15} />
+                {leftModeMeta[leftMode].launchText}
+              </button>
+            </div>
+
+            <div className="clicks-footer-actions">
               <button
                 type="button"
                 className="button secondary"
@@ -428,19 +454,6 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
               </button>
               <button
                 type="button"
-                className="button"
-                disabled={!canOperate || parsedAttackInterval === null}
-                onClick={() => {
-                  if (parsedAttackInterval !== null) {
-                    void runAction({ action: 'attack_interval', interval: parsedAttackInterval });
-                  }
-                }}
-              >
-                <Play size={15} />
-                周期左键
-              </button>
-              <button
-                type="button"
                 className="button secondary"
                 disabled={!canOperate || !status?.attack}
                 onClick={() => void runAction({ action: 'attack_stop', remember: true })}
@@ -449,101 +462,84 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
                 停止左键
               </button>
             </div>
-
-            <hr style={{ border: 0, borderTop: '1px solid var(--line)', margin: '4px 0' }} />
-
-            <label>
-              盔甲架模式检查间隔（默认 20 tick，当前 ≈{' '}
-              {parsedArmorInterval ? formatSeconds(parsedArmorInterval) : '无效'}）
-              <input
-                type="number"
-                min={MIN_CLICK_INTERVAL}
-                max={MAX_CLICK_INTERVAL}
-                step={1}
-                value={armorStandInterval}
-                onChange={(e) => setArmorStandInterval(e.target.value)}
-              />
-            </label>
-            <div className="actions" style={{ flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className="button"
-                disabled={!canOperate || parsedArmorInterval === null}
-                onClick={() => {
-                  if (parsedArmorInterval !== null) {
-                    void runAction({ action: 'attack_armorstand', interval: parsedArmorInterval });
-                  }
-                }}
-              >
-                <Shield size={15} />
-                盔甲架模式
-              </button>
-              <button
-                type="button"
-                className="button"
-                disabled={!canOperate}
-                onClick={() => void runAction({ action: 'attack_monster' })}
-              >
-                <Crosshair size={15} />
-                怪物模式（10 tick）
-              </button>
-            </div>
-            <small className="muted-text">
-              盔甲架模式：自动瞄准 {reach} 格内盔甲架攻击，无目标时主手右键最近可见音符盒一次；怪物模式：定位{' '}
-              {reach} 格内最近敌对生物后每 10 tick 攻击（不移动、不打玩家）。开启独立右键时两者自动暂停。
-            </small>
           </div>
         </section>
 
         {/* 右键控制 */}
-        <section className="panel">
+        <section className="panel clicks-card">
           <div className="panel-heading">
             <div>
               <h2>
-                <Hand size={17} style={{ verticalAlign: '-3px', marginRight: 6 }} />
-                右键控制（支持副手）
+                <Hand size={17} />
+                右键控制
               </h2>
-              <p className="muted" style={{ margin: '4px 0 0' }}>
-                对准方块交互/放置、对准实体交互、对准空气使用物品（下一 tick 自动松手）。
-              </p>
+              <p>同 tick 冲突时右键优先 · 支持空手触发音符盒</p>
             </div>
+            <span className={`pill ${status?.use ? 'ok' : 'muted'}`}>
+              {status?.use ? formatActionLabel(status.use, true) : '未运行'}
+            </span>
           </div>
-          <div className="panel-body config-form">
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={useOffhand}
-                onChange={(e) => setUseOffhand(e.target.checked)}
-              />
-              使用副手（offhand）执行右键
-            </label>
 
-            <label>
-              周期右键间隔（1–1200 tick，当前 ≈{' '}
-              {parsedUseInterval ? formatSeconds(parsedUseInterval) : '无效'}）
-              <input
-                type="number"
-                min={MIN_CLICK_INTERVAL}
-                max={MAX_CLICK_INTERVAL}
-                step={1}
-                value={useInterval}
-                onChange={(e) => setUseInterval(e.target.value)}
-              />
-            </label>
-            <div className="actions" style={{ gap: 6, flexWrap: 'wrap' }}>
-              {[1, 10, 20, 40].map((v) => (
-                <button
-                  key={v}
-                  type="button"
-                  className="button secondary"
-                  style={{ padding: '4px 10px', fontSize: '0.8rem' }}
-                  onClick={() => setUseInterval(String(v))}
-                >
-                  {v} tick
-                </button>
-              ))}
+          <div className="clicks-card-body">
+            <div className="clicks-segmented" role="tablist" aria-label="右键手部选择">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!useOffhand}
+                className={`clicks-seg-btn ${!useOffhand ? 'selected' : ''}`}
+                onClick={() => setUseOffhand(false)}
+              >
+                主手
+                {status?.use && !status.use.offhand && (
+                  <i className="clicks-live-dot" title="当前运行中" />
+                )}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={useOffhand}
+                className={`clicks-seg-btn ${useOffhand ? 'selected' : ''}`}
+                onClick={() => setUseOffhand(true)}
+              >
+                副手（offhand）
+                {status?.use?.offhand && <i className="clicks-live-dot" title="当前运行中" />}
+              </button>
             </div>
-            <div className="actions" style={{ flexWrap: 'wrap' }}>
+
+            <div className="clicks-mode-desc">
+              准星对准方块交互/放置、对准实体交互、对准空气使用{useOffhand ? '副手' : '主手'}物品并在下一 tick 自动松手；开启独立右键期间自动暂停盔甲架与怪物模式。
+            </div>
+
+            <div className="clicks-launch-row">
+              <label className="clicks-interval-box">
+                <span>间隔</span>
+                <input
+                  type="number"
+                  aria-label="右键周期间隔（tick）"
+                  min={MIN_CLICK_INTERVAL}
+                  max={MAX_CLICK_INTERVAL}
+                  step={1}
+                  value={useInterval}
+                  onChange={(e) => setUseInterval(e.target.value)}
+                />
+                <span>tick</span>
+                <span className="clicks-interval-sec">
+                  ≈ {parsedUseInterval ? formatSeconds(parsedUseInterval) : '无效'}
+                </span>
+              </label>
+
+              <button
+                type="button"
+                className="button clicks-launch-btn"
+                disabled={!canOperate || parsedUseInterval === null}
+                onClick={handleLaunchUse}
+              >
+                <Play size={15} />
+                {useOffhand ? '启动副手周期右键' : '启动周期右键'}
+              </button>
+            </div>
+
+            <div className="clicks-footer-actions">
               <button
                 type="button"
                 className="button secondary"
@@ -551,24 +547,7 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
                 onClick={() => void runAction({ action: 'use_once', offhand: useOffhand })}
               >
                 <MousePointerClick size={15} />
-                单次右键{useOffhand ? '（副手）' : ''}
-              </button>
-              <button
-                type="button"
-                className="button"
-                disabled={!canOperate || parsedUseInterval === null}
-                onClick={() => {
-                  if (parsedUseInterval !== null) {
-                    void runAction({
-                      action: 'use_interval',
-                      interval: parsedUseInterval,
-                      offhand: useOffhand,
-                    });
-                  }
-                }}
-              >
-                <Play size={15} />
-                周期右键{useOffhand ? '（副手）' : ''}
+                {useOffhand ? '单次副手右键' : '单次右键'}
               </button>
               <button
                 type="button"
@@ -580,48 +559,9 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
                 停止右键
               </button>
             </div>
-
-            <small className="muted-text">
-              支持空手右键音符盒、按钮、拉杆等方块；不支持长按吃东西或蓄力拉弓（持续模式已移除）。
-            </small>
           </div>
         </section>
       </div>
-
-      {/* 经典指令输入 */}
-      <section className="panel">
-        <div className="panel-heading">
-          <div>
-            <h2>
-              <Terminal size={17} style={{ verticalAlign: '-3px', marginRight: 6 }} />
-              快捷指令（兼容小狄版语法）
-            </h2>
-          </div>
-        </div>
-        <form
-          className="panel-body"
-          style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}
-          onSubmit={(e) => {
-            e.preventDefault();
-            void runTextCommand();
-          }}
-        >
-          <input
-            style={{ flex: '1 1 260px' }}
-            placeholder="例如：use once / attack interval 20 / attack armorstand 20 / use interval 20 offhand / click stop"
-            value={commandText}
-            disabled={!canOperate}
-            onChange={(e) => setCommandText(e.target.value)}
-          />
-          <button
-            type="submit"
-            className="button"
-            disabled={!canOperate || !commandText.trim()}
-          >
-            执行指令
-          </button>
-        </form>
-      </section>
     </div>
   );
 }

@@ -9,7 +9,7 @@ import type { PluginApi } from '../api.js';
 import clicksRunnerPlugin from './runner.js';
 import { registerClicksRoutes, registerClicksV1Routes, type ClicksApiService } from './api.js';
 import { ClickController } from './engine.js';
-import { parseClickTextCommand, type ClickActionResult } from './model.js';
+import { clickActionRequestSchema, type ClickActionResult } from './model.js';
 import { targetAtCrosshair, type Vec3Like } from './target.js';
 
 class TestVec3 implements Vec3Like {
@@ -255,50 +255,55 @@ function createMockBot(overrides: {
   };
 }
 
-test('text command parser covers all 6 modes, control commands, and rejects invalid/removed syntax', () => {
-  assert.deepEqual(parseClickTextCommand('attack once'), { ok: true, request: { action: 'attack_once' } });
-  assert.deepEqual(parseClickTextCommand('attack interval 20'), {
-    ok: true,
-    request: { action: 'attack_interval', interval: 20 },
-  });
-  assert.deepEqual(parseClickTextCommand('attack armorstand'), {
-    ok: true,
-    request: { action: 'attack_armorstand', interval: 20 },
-  });
-  assert.deepEqual(parseClickTextCommand('attack armorstand 12'), {
-    ok: true,
-    request: { action: 'attack_armorstand', interval: 12 },
-  });
-  assert.deepEqual(parseClickTextCommand('attack monster'), {
-    ok: true,
-    request: { action: 'attack_monster' },
-  });
-  assert.deepEqual(parseClickTextCommand('use once'), {
-    ok: true,
-    request: { action: 'use_once', offhand: false },
-  });
-  assert.deepEqual(parseClickTextCommand('use once offhand'), {
-    ok: true,
-    request: { action: 'use_once', offhand: true },
-  });
-  assert.deepEqual(parseClickTextCommand('use interval 1200 offhand'), {
-    ok: true,
-    request: { action: 'use_interval', interval: 1200, offhand: true },
-  });
-  assert.deepEqual(parseClickTextCommand('click stop'), { ok: true, request: { action: 'pause' } });
-  assert.deepEqual(parseClickTextCommand('click resume'), { ok: true, request: { action: 'resume' } });
-  assert.deepEqual(parseClickTextCommand('click cancel'), { ok: true, request: { action: 'cancel' } });
-  assert.deepEqual(parseClickTextCommand('click status'), { ok: true, request: { action: 'status' } });
+test('action schema validates all supported actions and rejects out-of-range intervals', () => {
+  assert.equal(clickActionRequestSchema.safeParse({ action: 'attack_once' }).success, true);
+  assert.equal(
+    clickActionRequestSchema.safeParse({ action: 'attack_interval', interval: 20 }).success,
+    true,
+  );
+  assert.equal(
+    clickActionRequestSchema.safeParse({ action: 'attack_armorstand' }).success,
+    true,
+  );
+  assert.equal(
+    clickActionRequestSchema.safeParse({ action: 'attack_monster' }).success,
+    true,
+  );
+  assert.equal(
+    clickActionRequestSchema.safeParse({ action: 'attack_monster', interval: 4 }).success,
+    true,
+  );
+  assert.equal(
+    clickActionRequestSchema.safeParse({ action: 'attack_monster', interval: 0 }).success,
+    false,
+  );
+  assert.equal(
+    clickActionRequestSchema.safeParse({ action: 'use_once', offhand: true }).success,
+    true,
+  );
+  assert.equal(
+    clickActionRequestSchema.safeParse({ action: 'use_interval', interval: 1200, offhand: true })
+      .success,
+    true,
+  );
+  assert.equal(clickActionRequestSchema.safeParse({ action: 'pause' }).success, true);
+  assert.equal(clickActionRequestSchema.safeParse({ action: 'resume' }).success, true);
+  assert.equal(clickActionRequestSchema.safeParse({ action: 'cancel' }).success, true);
+  assert.equal(clickActionRequestSchema.safeParse({ action: 'status' }).success, true);
 
-  const cont = parseClickTextCommand('attack continuous');
-  assert.equal(cont.ok, false);
-  assert.match(cont.message, /已移除/);
-
-  assert.equal(parseClickTextCommand('attack once offhand').ok, false);
-  assert.equal(parseClickTextCommand('attack interval 0').ok, false);
-  assert.equal(parseClickTextCommand('attack interval 1201').ok, false);
-  assert.equal(parseClickTextCommand('use interval 10.5').ok, false);
-  assert.equal(parseClickTextCommand('use stop offhand').ok, false);
+  assert.equal(
+    clickActionRequestSchema.safeParse({ action: 'attack_interval', interval: 0 }).success,
+    false,
+  );
+  assert.equal(
+    clickActionRequestSchema.safeParse({ action: 'attack_interval', interval: 1201 }).success,
+    false,
+  );
+  assert.equal(
+    clickActionRequestSchema.safeParse({ action: 'use_interval', interval: 10.5 }).success,
+    false,
+  );
+  assert.equal(clickActionRequestSchema.safeParse({ action: 'attack_continuous' }).success, false);
 });
 
 test('targetAtCrosshair respects block occlusion, ignoreBlocks, reach, and ignored entity types', () => {
@@ -576,7 +581,7 @@ test('armor stand mode attacks stand, triggers nearest visible note_block once w
   ctrl.dispose();
 });
 
-test('monster mode rejects when none in reach, locates once, then attacks every 10 ticks ignoring blocks', async () => {
+test('monster mode rejects when none in reach, locates once, then attacks on custom interval ignoring blocks', async () => {
   const blocks = new Map<string, { name: string }>([['0,65,-1', { name: 'glass' }]]);
   const mock = createMockBot({
     position: new TestVec3(0.5, 64, 0.5),
@@ -608,8 +613,9 @@ test('monster mode rejects when none in reach, locates once, then attacks every 
     height: 1.99,
     isValid: true,
   };
-  const okRes = await ctrl.handle({ action: 'attack_monster' });
+  const okRes = await ctrl.handle({ action: 'attack_monster', interval: 4 });
   assert.equal(okRes.ok, true);
+  assert.equal(okRes.status.attack?.interval, 4);
 
   // First tick performs one-time lookAt localization
   await ctrl.stepTickForTest();
@@ -617,8 +623,10 @@ test('monster mode rejects when none in reach, locates once, then attacks every 
   assert.equal(mock.looks.length, 1);
   assert.equal(mock.attacks.length, 0);
 
-  // After 10 ticks -> attacks skeleton through the block
-  for (let i = 0; i < 10; i++) await ctrl.stepTickForTest();
+  // Ticks 1..3: waiting; Tick 4 -> attacks skeleton through the block
+  for (let i = 0; i < 3; i++) await ctrl.stepTickForTest();
+  assert.equal(mock.attacks.length, 0);
+  await ctrl.stepTickForTest();
   assert.deepEqual(mock.attacks, [20]);
 
   ctrl.dispose();
@@ -871,24 +879,32 @@ test('API and Open API v1 routes enforce authorizeBot, unwrap runner replies, an
     assert.equal(offRes.json().online, false);
     assert.equal(offRes.json().status, null);
 
-    // Open API v1 command route wraps payload in { ok: true, data }
+    // Open API v1 action route wraps payload in { ok: true, data }
     runnerMode = 'ok';
-    const v1Cmd = await app.inject({
+    const v1Action = await app.inject({
       method: 'POST',
-      url: `/api/v1/plugins/clicks/${botId}/command`,
-      payload: { text: 'attack armorstand 20' },
+      url: `/api/v1/plugins/clicks/${botId}/action`,
+      payload: { action: 'attack_armorstand', interval: 20 },
     });
-    assert.equal(v1Cmd.statusCode, 200);
-    assert.equal(v1Cmd.json().ok, true);
-    assert.equal(v1Cmd.json().data.message, '执行成功');
+    assert.equal(v1Action.statusCode, 200);
+    assert.equal(v1Action.json().ok, true);
+    assert.equal(v1Action.json().data.message, '执行成功');
 
-    // Invalid command returns 400
-    const badCmd = await app.inject({
+    // Invalid action payload fails validation
+    const badAction = await app.inject({
+      method: 'POST',
+      url: `/api/v1/plugins/clicks/${botId}/action`,
+      payload: { action: 'attack_interval', interval: 0 },
+    });
+    assert.notEqual(badAction.statusCode, 200);
+
+    // Removed /command route returns 404
+    const removedCmd = await app.inject({
       method: 'POST',
       url: `/api/v1/plugins/clicks/${botId}/command`,
-      payload: { text: 'attack continuous' },
+      payload: { text: 'attack once' },
     });
-    assert.equal(badCmd.statusCode, 400);
+    assert.equal(removedCmd.statusCode, 404);
 
     assert.ok(authorizedCalls >= 5);
   } finally {

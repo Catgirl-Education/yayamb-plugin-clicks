@@ -5,14 +5,14 @@
 ## 功能一览
 
 ### 左键模式（仅主手，互相替换）
-- **单次左键**（`attack once`）：攻击准星 3 格内实体（含玩家）；对着方块或空气仅挥手，不发挖掘包。
-- **周期左键**（`attack interval <1–1200>`）：按当前准星每隔指定 tick 攻击一次，不自动瞄准、不挖掘。
-- **盔甲架模式**（`attack armorstand [1–1200]`，默认 20 tick）：优先自动瞄准并攻击 3 格内最近盔甲架（忽略遮挡）；若 3 格内无盔甲架，主手右键最近可见的音符盒一次并等待盔甲架重新出现。
-- **怪物模式**（`attack monster`）：启动时先定位 3 格内最近敌对生物并转头一次，之后每 10 tick 沿准星攻击敌对生物（忽略方块遮挡，不移动、不追踪、不打玩家）。
+- **单次左键**：攻击准星 3 格内实体（含玩家）；对着方块或空气仅挥手，不发挖掘包。
+- **周期左键**：按当前准星每隔指定 tick（1–1200）攻击一次，不自动瞄准、不挖掘。
+- **盔甲架模式**：优先自动瞄准并攻击 3 格内最近盔甲架（忽略遮挡）；若 3 格内无盔甲架，主手右键最近可见的音符盒一次并等待盔甲架重新出现（默认 20 tick，可调 1–1200）。
+- **怪物模式**：启动时先定位 3 格内最近敌对生物并转头一次，之后按设定间隔（默认 10 tick，可调 1–1200）沿准星攻击敌对生物（忽略方块遮挡，不移动、不追踪、不打玩家）。
 
 ### 右键模式（支持主手 / 副手 `offhand`）
-- **单次右键**（`use once [offhand]`）：准星对着实体交互，对着方块交互/放置（支持空手触发音符盒），对着空气使用手持物品并在下一 tick 自动松手。
-- **周期右键**（`use interval <1–1200> [offhand]`）：按设定间隔重复右键，每次在下一 tick 松手（不支持持续长按吃东西或蓄力）。
+- **单次右键**：准星对着实体交互，对着方块交互/放置（支持空手触发音符盒），对着空气使用手持物品并在下一 tick 自动松手。
+- **周期右键**：按设定间隔（1–1200 tick）重复右键，每次在下一 tick 松手（不支持持续长按吃东西或蓄力）。
 
 ### 组合与安全规则
 - **同 tick 冲突**：普通周期左键与周期右键可同时运行，同一 tick 冲突时右键优先；盔甲架与怪物模式在独立右键开启期间自动暂停。
@@ -55,18 +55,12 @@ pnpm build
 ### Web 内部接口
 - `GET /api/plugins/clicks/:botId/status`
 - `POST /api/plugins/clicks/:botId/action`
-- `POST /api/plugins/clicks/:botId/command`
 
 ### Open API v1（供客户端 Mod / 脚本通过 Bearer Token 调用）
 - `GET /api/v1/plugins/clicks/:botId/status`
 - `POST /api/v1/plugins/clicks/:botId/action`
-- `POST /api/v1/plugins/clicks/:botId/command`
 
-示例（`/api/v1/plugins/clicks/:botId/command`）：
-```json
-{ "text": "attack armorstand 20" }
-```
-或使用结构化动作（`/api/v1/plugins/clicks/:botId/action`）：
+示例（`/api/v1/plugins/clicks/:botId/action`）：
 ```json
 { "action": "use_once", "offhand": false }
 ```

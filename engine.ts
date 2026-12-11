@@ -2,9 +2,9 @@ import type { Bot } from 'mineflayer';
 import {
   DEFAULT_ARMOR_STAND_INTERVAL,
   DEFAULT_CLICK_REACH,
+  DEFAULT_MONSTER_INTERVAL,
   MAX_CLICK_INTERVAL,
   MIN_CLICK_INTERVAL,
-  MONSTER_INTERVAL,
   formatActionLabel,
   type ActiveClickSummary,
   type ClickActionRequest,
@@ -130,7 +130,7 @@ export class ClickController {
       case 'attack_armorstand':
         return this.startArmorStand(request.interval ?? DEFAULT_ARMOR_STAND_INTERVAL);
       case 'attack_monster':
-        return this.startMonster();
+        return this.startMonster(request.interval ?? DEFAULT_MONSTER_INTERVAL);
       case 'attack_stop':
         return this.stop('attack', request.remember ?? true);
       case 'use_once':
@@ -290,7 +290,14 @@ export class ClickController {
     return result;
   }
 
-  startMonster(): ClickActionResult {
+  startMonster(interval = DEFAULT_MONSTER_INTERVAL): ClickActionResult {
+    if (!Number.isInteger(interval) || interval < MIN_CLICK_INTERVAL || interval > MAX_CLICK_INTERVAL) {
+      return {
+        ok: false,
+        message: `参数无效：间隔必须为 ${MIN_CLICK_INTERVAL}–${MAX_CLICK_INTERVAL} tick`,
+        status: this.status(),
+      };
+    }
     const blocked = this.checkReadyForClick();
     if (blocked) return { ok: false, message: blocked, status: this.status() };
 
@@ -311,7 +318,7 @@ export class ClickController {
       };
     }
 
-    const result = this.start('attack', 'interval', MONSTER_INTERVAL, false, {
+    const result = this.start('attack', 'interval', interval, false, {
       monster,
       located: false,
       remaining: 1,
@@ -319,7 +326,7 @@ export class ClickController {
     if (result.ok && this.actions.attack) {
       return {
         ok: true,
-        message: `已开启怪物模式：单次瞄准目标后每 ${MONSTER_INTERVAL} tick 攻击（忽略方块遮挡，不移动追踪）`,
+        message: `已开启怪物模式：单次瞄准目标后每 ${interval} tick 攻击（忽略方块遮挡，不移动追踪）`,
         status: this.status(),
       };
     }
@@ -862,7 +869,7 @@ export class ClickController {
       }
 
       action.located = true;
-      action.remaining = MONSTER_INTERVAL;
+      action.remaining = action.interval;
     } catch (err) {
       if (this.actions.attack === action && !actionSignal.aborted) {
         this.stop('attack', false);

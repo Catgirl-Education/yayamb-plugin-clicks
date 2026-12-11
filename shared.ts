@@ -7,10 +7,8 @@ export const MAX_CLICK_INTERVAL = 1200;
 export const DEFAULT_CLICK_REACH = 3;
 export const DEFAULT_CLICK_INTERVAL = 20;
 export const DEFAULT_ARMOR_STAND_INTERVAL = 20;
-export const MONSTER_INTERVAL = 10;
-
-export const CLICK_HELP =
-  'attack/use once | interval <1–1200 tick> | stop；attack armorstand [间隔tick，默认20] 自动瞄准盔甲架；attack monster 单次定位怪物后每10gt左键；use 可在末尾加 offhand；click status/stop/resume/cancel。普通左键攻击实体（含玩家），不挖掘。';
+export const DEFAULT_MONSTER_INTERVAL = 10;
+export const MONSTER_INTERVAL = DEFAULT_MONSTER_INTERVAL;
 
 export type ClicksPlatformConfig = {
   reach: number;
@@ -22,7 +20,7 @@ export type ClickActionRequest =
   | { action: 'attack_once' }
   | { action: 'attack_interval'; interval: number }
   | { action: 'attack_armorstand'; interval?: number }
-  | { action: 'attack_monster' }
+  | { action: 'attack_monster'; interval?: number }
   | { action: 'attack_stop'; remember?: boolean }
   | { action: 'use_once'; offhand?: boolean }
   | { action: 'use_interval'; interval: number; offhand?: boolean }
