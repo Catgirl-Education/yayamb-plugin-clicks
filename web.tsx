@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  BookmarkPlus,
   Crosshair,
   Hand,
   MousePointerClick,
@@ -9,6 +10,8 @@ import {
   Shield,
   Square,
   Sword,
+  Trash2,
+  Wrench,
   XCircle,
 } from 'lucide-react';
 import type { BotWebContext, PluginSettingsContext, WebPlugin } from '../web';
@@ -20,10 +23,14 @@ import {
   DEFAULT_MONSTER_INTERVAL,
   MAX_CLICK_INTERVAL,
   MIN_CLICK_INTERVAL,
+  PRESET_RADIUS,
   formatActionLabel,
+  formatPresetClicksSummary,
   normalizePlatformConfig,
   type ClickActionRequest,
   type ClickActionResult,
+  type ClickPresetMutationResult,
+  type ClickPresetRecord,
   type ClickStatusApiResponse,
 } from './shared';
 import './clicks.css';
@@ -32,7 +39,7 @@ type LeftModeKey = 'interval' | 'armorstand' | 'monster';
 
 async function clicksFetch<T>(
   path: string,
-  method: 'GET' | 'POST' = 'GET',
+  method: 'GET' | 'POST' | 'DELETE' = 'GET',
   body?: unknown,
   signal?: AbortSignal,
 ): Promise<T> {
@@ -80,11 +87,45 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
   });
   const [useOffhand, setUseOffhand] = useState(false);
   const [useInterval, setUseInterval] = useState(String(DEFAULT_CLICK_INTERVAL));
+  const [presets, setPresets] = useState<ClickPresetRecord[]>([]);
+  const [presetName, setPresetName] = useState('');
+  const [presetsLoading, setPresetsLoading] = useState(true);
+  const [presetFeedback, setPresetFeedback] = useState<{
+    kind: 'error' | 'success';
+    text: string;
+  } | null>(null);
   const initializedDefaultsRef = useRef(false);
 
   const botOnline = bot.state.status === 'online' && Boolean(system?.runnerConnected);
   const liteMode = Boolean(bot.modules.performance?.liteMode);
   const canOperate = botOnline && !liteMode && !submitting;
+
+  const refreshPresets = useCallback(
+    async (silent = false, signal?: AbortSignal) => {
+      if (!silent) setPresetsLoading(true);
+      try {
+        const res = await clicksFetch<{ presets: ClickPresetRecord[] }>(
+          `/${bot.id}/presets`,
+          'GET',
+          undefined,
+          signal,
+        );
+        if (signal?.aborted) return;
+        setPresets(res.presets);
+      } catch (err) {
+        if (signal?.aborted) return;
+        if (!silent) {
+          setPresetFeedback({
+            kind: 'error',
+            text: err instanceof Error ? err.message : '读取挂机预设失败',
+          });
+        }
+      } finally {
+        if (!signal?.aborted && !silent) setPresetsLoading(false);
+      }
+    },
+    [bot.id],
+  );
 
   const refreshStatus = useCallback(
     async (silent = false, signal?: AbortSignal) => {
@@ -93,7 +134,7 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
         const res = await clicksFetch<ClickStatusApiResponse>(`/${bot.id}/status`, 'GET', undefined, signal);
         if (signal?.aborted) return;
         setData(res);
-        setError('');
+        if (!silent) setError('');
         if (!initializedDefaultsRef.current && res.config?.defaultInterval) {
           initializedDefaultsRef.current = true;
           const def = String(res.config.defaultInterval);
@@ -116,8 +157,11 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
     initializedDefaultsRef.current = false;
     setNotice('');
     setError('');
+    setPresetName('');
+    setPresetFeedback(null);
     const controller = new AbortController();
     void refreshStatus(false, controller.signal);
+    void refreshPresets(false, controller.signal);
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         void refreshStatus(true, controller.signal);
@@ -127,7 +171,7 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
       controller.abort();
       window.clearInterval(timer);
     };
-  }, [bot.id, refreshStatus]);
+  }, [bot.id, refreshStatus, refreshPresets]);
 
   async function runAction(request: ClickActionRequest) {
     setSubmitting(true);
@@ -150,6 +194,118 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : '执行失败');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function saveCurrentPreset() {
+    const trimmed = presetName.trim();
+    if (!trimmed) return;
+    setSubmitting(true);
+    setPresetFeedback(null);
+    try {
+      const res = await clicksFetch<ClickPresetMutationResult>(`/${bot.id}/presets`, 'POST', {
+        name: trimmed,
+      });
+      if (res.status) {
+        setData((prev) => ({
+          online: true,
+          busy: res.status!.pausedByBusy,
+          status: res.status!,
+          config: prev?.config ?? {
+            reach: res.status!.reach,
+            defaultInterval: DEFAULT_CLICK_INTERVAL,
+          },
+        }));
+      }
+      if (res.ok) {
+        setPresetFeedback({ kind: 'success', text: res.message });
+        setPresetName('');
+        await refreshPresets(true);
+      } else {
+        setPresetFeedback({ kind: 'error', text: res.message });
+      }
+    } catch (err) {
+      setPresetFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : '保存挂机预设失败',
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function startSavedPreset(name: string) {
+    setSubmitting(true);
+    setPresetFeedback(null);
+    try {
+      const res = await clicksFetch<ClickPresetMutationResult>(
+        `/${bot.id}/presets/${encodeURIComponent(name)}/start`,
+        'POST',
+      );
+      if (res.status) {
+        setData((prev) => ({
+          online: true,
+          busy: res.status!.pausedByBusy,
+          status: res.status!,
+          config: prev?.config ?? {
+            reach: res.status!.reach,
+            defaultInterval: DEFAULT_CLICK_INTERVAL,
+          },
+        }));
+      }
+      setPresetFeedback({ kind: res.ok ? 'success' : 'error', text: res.message });
+    } catch (err) {
+      setPresetFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : '启动挂机预设失败',
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function calibrateSavedPreset(name: string) {
+    setSubmitting(true);
+    setPresetFeedback(null);
+    try {
+      const res = await clicksFetch<ClickPresetMutationResult>(
+        `/${bot.id}/presets/${encodeURIComponent(name)}/calibrate`,
+        'POST',
+      );
+      if (res.ok) {
+        setPresetFeedback({ kind: 'success', text: res.message });
+        await refreshPresets(true);
+      } else {
+        setPresetFeedback({ kind: 'error', text: res.message });
+      }
+    } catch (err) {
+      setPresetFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : '校准预设武器失败',
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function deleteSavedPreset(name: string) {
+    if (!window.confirm(`确定删除挂机预设「${name}」吗？此操作无法撤销。`)) return;
+    setSubmitting(true);
+    setPresetFeedback(null);
+    try {
+      const res = await clicksFetch<{ ok: boolean; message: string }>(
+        `/${bot.id}/presets/${encodeURIComponent(name)}`,
+        'DELETE',
+      );
+      setPresetFeedback({ kind: 'success', text: res.message });
+      await refreshPresets(true);
+    } catch (err) {
+      setPresetFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : '删除挂机预设失败',
+      });
     } finally {
       setSubmitting(false);
     }
@@ -356,7 +512,12 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
               {status.stoppedPlan.use && (
                 <span>
                   右键（周期 {status.stoppedPlan.use.interval} tick
-                  {status.stoppedPlan.use.offhand ? ' · 副手' : ''}）
+                  {status.stoppedPlan.use.offhand ? ' · 副手' : ''}）{' '}
+                </span>
+              )}
+              {status.stoppedPlan.weapon && (
+                <span>
+                  武器（{status.stoppedPlan.weapon.displayName || status.stoppedPlan.weapon.name}）
                 </span>
               )}
             </div>
@@ -562,6 +723,139 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
           </div>
         </section>
       </div>
+
+      {/* 挂机预设 */}
+      <section className="panel">
+        <div className="panel-heading">
+          <div>
+            <h2>
+              <BookmarkPlus size={17} />
+              挂机预设
+            </h2>
+            <p>
+              按本 Bot 独立持久保存；记录当前位置、朝向、快捷栏 / 剑类武器指纹与周期左右键，回到{' '}
+              {PRESET_RADIUS} 格内可一键启动。
+            </p>
+          </div>
+          <span className="pill">{presets.length} 个预设</span>
+        </div>
+
+        <div className="clicks-presets-body">
+          {presetFeedback && (
+            <div
+              className={`alert ${presetFeedback.kind === 'error' ? 'error' : 'success'}`}
+              role={presetFeedback.kind === 'error' ? 'alert' : 'status'}
+            >
+              {presetFeedback.text}
+            </div>
+          )}
+
+          <form
+            className="clicks-preset-create"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void saveCurrentPreset();
+            }}
+          >
+            <input
+              maxLength={24}
+              placeholder="输入预设名称（1–24 字，如 刷怪塔1号）"
+              value={presetName}
+              disabled={!canOperate}
+              onChange={(e) => setPresetName(e.target.value)}
+            />
+            <button
+              type="submit"
+              className="button"
+              disabled={
+                !canOperate ||
+                !presetName.trim() ||
+                !(status?.attack?.mode === 'interval' || status?.use?.mode === 'interval')
+              }
+              title={
+                status?.attack?.mode === 'interval' || status?.use?.mode === 'interval'
+                  ? '保存当前周期左右键、坐标、朝向与快捷栏/武器为预设'
+                  : '请先开启至少一种周期左键或周期右键模式'
+              }
+            >
+              <BookmarkPlus size={15} />
+              保存当前为预设
+            </button>
+          </form>
+
+          {presetsLoading && !presets.length ? (
+            <div className="clicks-preset-empty">正在读取挂机预设…</div>
+          ) : !presets.length ? (
+            <div className="clicks-preset-empty">
+              暂无已保存的挂机预设。先在上方开启周期左右键，输入名称点击「保存当前为预设」即可。
+            </div>
+          ) : (
+            <div className="clicks-preset-list">
+              {presets.map((preset) => {
+                const actionBadges = formatPresetClicksSummary(preset.clicks);
+                return (
+                  <div key={preset.name} className="clicks-preset-item">
+                    <div className="clicks-preset-main">
+                      <div className="clicks-preset-title">
+                        <strong>{preset.name}</strong>
+                        {actionBadges.map((text) => (
+                          <span key={text} className="pill ok">
+                            {text}
+                          </span>
+                        ))}
+                        {preset.weapon ? (
+                          <span className="pill accent">
+                            剑：{preset.weapon.displayName || preset.weapon.name}（已校准）
+                          </span>
+                        ) : (
+                          <span className="pill">快捷栏 #{preset.slot + 1}</span>
+                        )}
+                      </div>
+                      <div className="clicks-preset-meta">
+                        <span>
+                          位置：{preset.dimension} ({preset.x.toFixed(1)}, {preset.y.toFixed(1)},{' '}
+                          {preset.z.toFixed(1)})
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="clicks-preset-actions">
+                      <button
+                        type="button"
+                        className="button"
+                        disabled={!canOperate}
+                        onClick={() => void startSavedPreset(preset.name)}
+                      >
+                        <Play size={14} />
+                        启动
+                      </button>
+                      <button
+                        type="button"
+                        className="button secondary"
+                        disabled={!canOperate}
+                        title="用 Bot 当前主手持有的剑更新此预设的武器指纹"
+                        onClick={() => void calibrateSavedPreset(preset.name)}
+                      >
+                        <Wrench size={14} />
+                        校准武器
+                      </button>
+                      <button
+                        type="button"
+                        className="button secondary"
+                        disabled={submitting}
+                        onClick={() => void deleteSavedPreset(preset.name)}
+                      >
+                        <Trash2 size={14} />
+                        删除
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </section>
     </div>
   );
 }

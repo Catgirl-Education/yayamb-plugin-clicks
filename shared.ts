@@ -9,10 +9,48 @@ export const DEFAULT_CLICK_INTERVAL = 20;
 export const DEFAULT_ARMOR_STAND_INTERVAL = 20;
 export const DEFAULT_MONSTER_INTERVAL = 10;
 export const MONSTER_INTERVAL = DEFAULT_MONSTER_INTERVAL;
+export const PRESET_RADIUS = 1.5;
 
 export type ClicksPlatformConfig = {
   reach: number;
   defaultInterval: number;
+};
+
+export type PresetWeapon = {
+  name: string;
+  displayName?: string;
+  fingerprint: string;
+};
+
+export type PresetRepeatedClicks = {
+  attack?: {
+    mode: 'interval';
+    interval: number;
+    target?: AttackTarget;
+  };
+  use?: {
+    mode: 'interval';
+    interval: number;
+    offhand: boolean;
+  };
+};
+
+export type ClickPresetData = {
+  dimension: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  pitch: number;
+  slot: number;
+  clicks: PresetRepeatedClicks;
+  weapon?: PresetWeapon;
+};
+
+export type ClickPresetRecord = ClickPresetData & {
+  name: string;
+  createdAt: string;
+  updatedAt: string;
 };
 
 export type ClickActionRequest =
@@ -28,6 +66,12 @@ export type ClickActionRequest =
   | { action: 'pause' }
   | { action: 'resume' }
   | { action: 'cancel' };
+
+export type RunnerClickCommand =
+  | ClickActionRequest
+  | { action: 'preset_capture' }
+  | { action: 'preset_read_weapon' }
+  | { action: 'preset_apply'; name?: string; preset: ClickPresetData };
 
 export type ActiveClickSummary = {
   mode: ClickMode;
@@ -55,6 +99,7 @@ export type SavedClickPlanSummary = {
   z: number;
   yaw: number;
   pitch: number;
+  weapon?: PresetWeapon;
 };
 
 export type ClickStatusSnapshot = {
@@ -79,6 +124,15 @@ export type ClickActionResult = {
   ok: boolean;
   message: string;
   status: ClickStatusSnapshot;
+  capture?: ClickPresetData;
+  weapon?: PresetWeapon;
+};
+
+export type ClickPresetMutationResult = {
+  ok: boolean;
+  message: string;
+  preset?: ClickPresetRecord;
+  status?: ClickStatusSnapshot;
 };
 
 export type ClickStatusApiResponse = {
@@ -129,4 +183,21 @@ export function formatActionLabel(action: ActiveClickSummary | null, compact = f
         : '';
   const modeText = action.mode === 'interval' ? `周期 ${action.interval} tick` : '单次';
   return `${prefix}${modeText}${action.offhand ? '（副手）' : ''}`;
+}
+
+export function formatPresetClicksSummary(clicks: PresetRepeatedClicks): string[] {
+  const parts: string[] = [];
+  if (clicks.attack) {
+    const prefix =
+      clicks.attack.target === 'armorstand'
+        ? '盔甲架 '
+        : clicks.attack.target === 'monster'
+          ? '怪物 '
+          : '周期 ';
+    parts.push(`左：${prefix}${clicks.attack.interval} tick`);
+  }
+  if (clicks.use) {
+    parts.push(`右：${clicks.use.interval} tick${clicks.use.offhand ? ' · 副手' : ''}`);
+  }
+  return parts;
 }

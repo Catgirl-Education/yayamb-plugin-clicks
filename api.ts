@@ -4,13 +4,20 @@ import type { ApiPluginModule, PluginApi } from '../api.js';
 import { manifest } from './manifest.js';
 import {
   clickActionRequestSchema,
+  clickPresetDataSchema,
   normalizePlatformConfig,
+  presetNameSchema,
   type ClickActionRequest,
   type ClickActionResult,
+  type ClickPresetData,
+  type ClickPresetMutationResult,
+  type ClickPresetRecord,
   type ClickStatusApiResponse,
   type ClickStatusSnapshot,
   type ClicksPlatformConfig,
+  type RunnerClickCommand,
 } from './model.js';
+import { weaponDisplayLabel } from './weapon.js';
 
 const botIdSchema = z.string().uuid('无效的 Bot ID');
 
@@ -21,6 +28,11 @@ export type ClicksApiService = {
   getSettings: () => Promise<ClicksPlatformConfig>;
   getStatus: (botId: string) => Promise<ClickStatusApiResponse>;
   executeAction: (botId: string, request: ClickActionRequest) => Promise<ClickActionResult>;
+  listPresets: (botId: string) => Promise<ClickPresetRecord[]>;
+  savePreset: (botId: string, name: string) => Promise<ClickPresetMutationResult>;
+  calibratePreset: (botId: string, name: string) => Promise<ClickPresetMutationResult>;
+  startPreset: (botId: string, name: string) => Promise<ClickPresetMutationResult>;
+  deletePreset: (botId: string, name: string) => Promise<{ ok: boolean; message: string; name: string }>;
 };
 
 function fail(message: string, statusCode: number, apiCode?: string): Error {
@@ -65,6 +77,43 @@ function mapRunnerError(err: unknown): Error {
   return fail(message || '执行左右键指令失败', 409, 'CONFLICT');
 }
 
+function toIsoString(value: unknown): string {
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === 'string') return value;
+  return new Date().toISOString();
+}
+
+function mapPresetRow(row: {
+  name: string;
+  data: unknown;
+  created_at: unknown;
+  updated_at: unknown;
+}): ClickPresetRecord | null {
+  const parsed = clickPresetDataSchema.safeParse(row.data);
+  if (!parsed.success) return null;
+  return {
+    name: row.name,
+    ...parsed.data,
+    createdAt: toIsoString(row.created_at),
+    updatedAt: toIsoString(row.updated_at),
+  };
+}
+
+export async function migrateClicksTables(db: PluginApi['db']) {
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS plugin_clicks_presets (
+      bot_id uuid NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+      name text NOT NULL,
+      data jsonb NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (bot_id, name)
+    );
+    CREATE INDEX IF NOT EXISTS plugin_clicks_presets_bot_idx
+      ON plugin_clicks_presets (bot_id, updated_at DESC);
+  `);
+}
+
 const lastKnownStatus = new Map<string, ClickStatusSnapshot>();
 
 function createClicksService(api: PluginApi): ClicksApiService {
@@ -75,7 +124,7 @@ function createClicksService(api: PluginApi): ClicksApiService {
 
   async function dispatch(
     botId: string,
-    request: ClickActionRequest,
+    request: RunnerClickCommand,
     retries = 0,
   ): Promise<ClickActionResult> {
     const settings = await getSettings();
@@ -157,7 +206,179 @@ function createClicksService(api: PluginApi): ClicksApiService {
     }
   }
 
-  return { getSettings, getStatus, executeAction };
+  async function listPresets(botId: string): Promise<ClickPresetRecord[]> {
+    const res = await api.db.query(
+      `SELECT name, data, created_at, updated_at
+       FROM plugin_clicks_presets
+       WHERE bot_id = $1
+       ORDER BY name ASC`,
+      [botId],
+    );
+    return res.rows
+      .map((row) => mapPresetRow(row as Parameters<typeof mapPresetRow>[0]))
+      .filter((item): item is ClickPresetRecord => item !== null);
+  }
+
+  async function savePreset(botId: string, rawName: string): Promise<ClickPresetMutationResult> {
+    const name = presetNameSchema.parse(rawName);
+    const existing = await api.db.query(
+      'SELECT 1 FROM plugin_clicks_presets WHERE bot_id = $1 AND name = $2',
+      [botId, name],
+    );
+    if (existing.rowCount) {
+      throw fail(`已存在同名挂机预设「${name}」，请换个名字或先删除旧预设`, 409, 'CONFLICT');
+    }
+
+    let result: ClickActionResult;
+    try {
+      result = await dispatch(botId, { action: 'preset_capture' }, 1);
+    } catch (err) {
+      throw mapRunnerError(err);
+    }
+    if (!result.ok || !result.capture) {
+      return { ok: false, message: result.message, status: result.status };
+    }
+
+    const capture: ClickPresetData = clickPresetDataSchema.parse(result.capture);
+    const inserted = await api.db.query(
+      `INSERT INTO plugin_clicks_presets(bot_id, name, data)
+       VALUES($1, $2, $3::jsonb)
+       ON CONFLICT (bot_id, name) DO NOTHING
+       RETURNING name, data, created_at, updated_at`,
+      [botId, name, JSON.stringify(capture)],
+    );
+    if (!inserted.rowCount) {
+      throw fail(`已存在同名挂机预设「${name}」，请换个名字或先删除旧预设`, 409, 'CONFLICT');
+    }
+
+    const preset = mapPresetRow(inserted.rows[0] as Parameters<typeof mapPresetRow>[0])!;
+    const spotText = `${preset.dimension} (${preset.x.toFixed(1)}, ${preset.y.toFixed(1)}, ${preset.z.toFixed(1)})`;
+    const equipText = preset.weapon
+      ? `已校准武器「${weaponDisplayLabel(preset.weapon)}」`
+      : `快捷栏第 ${preset.slot + 1} 格`;
+    return {
+      ok: true,
+      message: `已保存挂机预设「${name}」：${spotText}，${equipText}`,
+      preset,
+      status: result.status,
+    };
+  }
+
+  async function calibratePreset(
+    botId: string,
+    rawName: string,
+  ): Promise<ClickPresetMutationResult> {
+    const name = presetNameSchema.parse(rawName);
+    const found = await api.db.query(
+      'SELECT name, data, created_at, updated_at FROM plugin_clicks_presets WHERE bot_id = $1 AND name = $2',
+      [botId, name],
+    );
+    if (!found.rowCount) {
+      throw fail(`找不到挂机预设「${name}」`, 404, 'NOT_FOUND');
+    }
+    const existing = mapPresetRow(found.rows[0] as Parameters<typeof mapPresetRow>[0]);
+    if (!existing) {
+      throw fail(`挂机预设「${name}」数据已损坏，请删除后重新保存`, 409, 'CONFLICT');
+    }
+
+    let result: ClickActionResult;
+    try {
+      result = await dispatch(botId, { action: 'preset_read_weapon' }, 1);
+    } catch (err) {
+      throw mapRunnerError(err);
+    }
+    if (!result.ok || !result.weapon) {
+      return { ok: false, message: result.message, status: result.status };
+    }
+
+    const nextData: ClickPresetData = clickPresetDataSchema.parse({
+      dimension: existing.dimension,
+      x: existing.x,
+      y: existing.y,
+      z: existing.z,
+      yaw: existing.yaw,
+      pitch: existing.pitch,
+      slot: existing.slot,
+      clicks: existing.clicks,
+      weapon: result.weapon,
+    });
+    const updated = await api.db.query(
+      `UPDATE plugin_clicks_presets
+       SET data = $3::jsonb, updated_at = now()
+       WHERE bot_id = $1 AND name = $2
+       RETURNING name, data, created_at, updated_at`,
+      [botId, name, JSON.stringify(nextData)],
+    );
+    const preset = mapPresetRow(updated.rows[0] as Parameters<typeof mapPresetRow>[0])!;
+    return {
+      ok: true,
+      message: `已校准预设「${name}」的武器为「${weaponDisplayLabel(result.weapon)}」，坐标与左右键设置不变`,
+      preset,
+      status: result.status,
+    };
+  }
+
+  async function startPreset(botId: string, rawName: string): Promise<ClickPresetMutationResult> {
+    const name = presetNameSchema.parse(rawName);
+    const found = await api.db.query(
+      'SELECT name, data, created_at, updated_at FROM plugin_clicks_presets WHERE bot_id = $1 AND name = $2',
+      [botId, name],
+    );
+    if (!found.rowCount) {
+      throw fail(`找不到挂机预设「${name}」`, 404, 'NOT_FOUND');
+    }
+    const preset = mapPresetRow(found.rows[0] as Parameters<typeof mapPresetRow>[0]);
+    if (!preset) {
+      throw fail(`挂机预设「${name}」数据无效，请删除后重新保存`, 409, 'CONFLICT');
+    }
+
+    const data: ClickPresetData = {
+      dimension: preset.dimension,
+      x: preset.x,
+      y: preset.y,
+      z: preset.z,
+      yaw: preset.yaw,
+      pitch: preset.pitch,
+      slot: preset.slot,
+      clicks: preset.clicks,
+      ...(preset.weapon ? { weapon: preset.weapon } : {}),
+    };
+    let result: ClickActionResult;
+    try {
+      result = await dispatch(botId, { action: 'preset_apply', name, preset: data }, 1);
+    } catch (err) {
+      throw mapRunnerError(err);
+    }
+    return {
+      ok: result.ok,
+      message: result.message,
+      preset,
+      status: result.status,
+    };
+  }
+
+  async function deletePreset(botId: string, rawName: string) {
+    const name = presetNameSchema.parse(rawName);
+    const res = await api.db.query(
+      'DELETE FROM plugin_clicks_presets WHERE bot_id = $1 AND name = $2',
+      [botId, name],
+    );
+    if (!res.rowCount) {
+      throw fail(`找不到挂机预设「${name}」`, 404, 'NOT_FOUND');
+    }
+    return { ok: true, message: `已删除挂机预设「${name}」`, name };
+  }
+
+  return {
+    getSettings,
+    getStatus,
+    executeAction,
+    listPresets,
+    savePreset,
+    calibratePreset,
+    startPreset,
+    deletePreset,
+  };
 }
 
 export async function registerClicksRoutes(api: PluginApi) {
@@ -176,6 +397,46 @@ export async function registerClicksRoutes(api: PluginApi) {
     const action = clickActionRequestSchema.parse(req.body ?? {});
     return service.executeAction(botId, action);
   });
+
+  api.app.get<{ Params: { botId: string } }>('/api/plugins/clicks/:botId/presets', async (req) => {
+    const botId = botIdSchema.parse(req.params.botId);
+    await api.authorizeBot(botId, requireRequestUser(req));
+    return { presets: await service.listPresets(botId) };
+  });
+
+  api.app.post<{ Params: { botId: string } }>('/api/plugins/clicks/:botId/presets', async (req) => {
+    const botId = botIdSchema.parse(req.params.botId);
+    await api.authorizeBot(botId, requireRequestUser(req));
+    const { name } = z.object({ name: presetNameSchema }).parse(req.body ?? {});
+    return service.savePreset(botId, name);
+  });
+
+  api.app.post<{ Params: { botId: string; name: string } }>(
+    '/api/plugins/clicks/:botId/presets/:name/calibrate',
+    async (req) => {
+      const botId = botIdSchema.parse(req.params.botId);
+      await api.authorizeBot(botId, requireRequestUser(req));
+      return service.calibratePreset(botId, req.params.name);
+    },
+  );
+
+  api.app.post<{ Params: { botId: string; name: string } }>(
+    '/api/plugins/clicks/:botId/presets/:name/start',
+    async (req) => {
+      const botId = botIdSchema.parse(req.params.botId);
+      await api.authorizeBot(botId, requireRequestUser(req));
+      return service.startPreset(botId, req.params.name);
+    },
+  );
+
+  api.app.delete<{ Params: { botId: string; name: string } }>(
+    '/api/plugins/clicks/:botId/presets/:name',
+    async (req) => {
+      const botId = botIdSchema.parse(req.params.botId);
+      await api.authorizeBot(botId, requireRequestUser(req));
+      return service.deletePreset(botId, req.params.name);
+    },
+  );
 }
 
 export async function registerClicksV1Routes(api: PluginApi) {
@@ -195,10 +456,55 @@ export async function registerClicksV1Routes(api: PluginApi) {
     const data = await service.executeAction(botId, action);
     return { ok: true, data };
   });
+
+  api.app.get<{ Params: { botId: string } }>('/:botId/presets', async (req) => {
+    const botId = botIdSchema.parse(req.params.botId);
+    await api.authorizeBot(botId, requireRequestUser(req));
+    return { ok: true, data: { presets: await service.listPresets(botId) } };
+  });
+
+  api.app.post<{ Params: { botId: string } }>('/:botId/presets', async (req) => {
+    const botId = botIdSchema.parse(req.params.botId);
+    await api.authorizeBot(botId, requireRequestUser(req));
+    const { name } = z.object({ name: presetNameSchema }).parse(req.body ?? {});
+    const data = await service.savePreset(botId, name);
+    return { ok: true, data };
+  });
+
+  api.app.post<{ Params: { botId: string; name: string } }>(
+    '/:botId/presets/:name/calibrate',
+    async (req) => {
+      const botId = botIdSchema.parse(req.params.botId);
+      await api.authorizeBot(botId, requireRequestUser(req));
+      const data = await service.calibratePreset(botId, req.params.name);
+      return { ok: true, data };
+    },
+  );
+
+  api.app.post<{ Params: { botId: string; name: string } }>(
+    '/:botId/presets/:name/start',
+    async (req) => {
+      const botId = botIdSchema.parse(req.params.botId);
+      await api.authorizeBot(botId, requireRequestUser(req));
+      const data = await service.startPreset(botId, req.params.name);
+      return { ok: true, data };
+    },
+  );
+
+  api.app.delete<{ Params: { botId: string; name: string } }>(
+    '/:botId/presets/:name',
+    async (req) => {
+      const botId = botIdSchema.parse(req.params.botId);
+      await api.authorizeBot(botId, requireRequestUser(req));
+      const data = await service.deletePreset(botId, req.params.name);
+      return { ok: true, data };
+    },
+  );
 }
 
 const clicksApiPlugin: ApiPluginModule = {
   manifest,
+  migrate: migrateClicksTables,
   register: registerClicksRoutes,
   registerV1: registerClicksV1Routes,
 };

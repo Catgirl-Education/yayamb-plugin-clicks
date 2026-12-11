@@ -1,16 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Bot } from 'mineflayer';
 import { attachRunnerPlugins, type PluginContext } from '../runner.js';
 import type { PluginApi } from '../api.js';
 import clicksRunnerPlugin from './runner.js';
-import { registerClicksRoutes, registerClicksV1Routes, type ClicksApiService } from './api.js';
+import {
+  migrateClicksTables,
+  registerClicksRoutes,
+  registerClicksV1Routes,
+  type ClicksApiService,
+} from './api.js';
 import { ClickController } from './engine.js';
 import { clickActionRequestSchema, type ClickActionResult } from './model.js';
+import { createFileReconnectStore, createMemoryReconnectStore } from './reconnect.js';
 import { targetAtCrosshair, type Vec3Like } from './target.js';
+import { matchesPresetWeapon, readPresetWeapon, type InventoryItemLike } from './weapon.js';
 
 class TestVec3 implements Vec3Like {
   constructor(
@@ -86,8 +96,11 @@ function createMockBot(overrides: {
   health?: number;
   physicsEnabled?: boolean;
   liteMode?: boolean;
-  heldItem?: { name: string } | null;
-  offhandItem?: { name: string } | null;
+  quickBarSlot?: number;
+  heldItem?: InventoryItemLike | null;
+  offhandItem?: InventoryItemLike | null;
+  inventoryItems?: InventoryItemLike[];
+  vehicle?: unknown;
   useEntityHasLocation?: boolean;
   blockPlaceHasInsideBlock?: boolean;
   entities?: Record<number, MockEntity>;
@@ -113,6 +126,7 @@ function createMockBot(overrides: {
   const swings: string[] = [];
   const activates: boolean[] = [];
   const looks: { yaw: number; pitch: number }[] = [];
+  const equipped: InventoryItemLike[] = [];
   let deactivates = 0;
 
   const emitter = new EventEmitter();
@@ -125,11 +139,22 @@ function createMockBot(overrides: {
     },
     health: overrides.health ?? 20,
     physicsEnabled: overrides.physicsEnabled ?? true,
+    quickBarSlot: overrides.quickBarSlot ?? 0,
+    vehicle: overrides.vehicle ?? null,
     currentWindow: null as unknown,
     usingHeldItem: false,
-    heldItem: overrides.heldItem ?? null,
+    heldItem: (overrides.heldItem ?? null) as InventoryItemLike | null,
     inventory: {
       slots: Object.assign(Array(46).fill(null), { 45: overrides.offhandItem ?? null }),
+      items: () => overrides.inventoryItems ?? (bot.heldItem ? [bot.heldItem] : []),
+    },
+    setQuickBarSlot(slot: number) {
+      bot.quickBarSlot = slot;
+    },
+    async equip(item: InventoryItemLike, destination: string) {
+      assert.equal(destination, 'hand');
+      bot.heldItem = item;
+      equipped.push(item);
     },
     registry: {
       blocksByName: { note_block: { id: 25 } },
@@ -251,6 +276,7 @@ function createMockBot(overrides: {
     swings,
     activates,
     looks,
+    equipped,
     getDeactivates: () => deactivates,
   };
 }
@@ -909,5 +935,624 @@ test('API and Open API v1 routes enforce authorizeBot, unwrap runner replies, an
     assert.ok(authorizedCalls >= 5);
   } finally {
     await app.close();
+  }
+});
+
+test('preset weapon fingerprint ignores durability and repair cost while matching enchantments order-insensitively', () => {
+  assert.equal(readPresetWeapon({ name: 'diamond_pickaxe' }), undefined);
+
+  const swordA: InventoryItemLike = {
+    name: 'netherite_sword',
+    components: [
+      { type: 'minecraft:damage', data: 12 },
+      { type: 'minecraft:repair_cost', data: 1 },
+      {
+        type: 'minecraft:enchantments',
+        data: {
+          enchantments: [
+            { id: 'sharpness', level: 5 },
+            { id: 'looting', level: 3 },
+          ],
+        },
+      },
+    ],
+  };
+  const swordB: InventoryItemLike = {
+    name: 'netherite_sword',
+    components: [
+      { type: 'minecraft:damage', data: 480 },
+      { type: 'minecraft:repair_cost', data: 7 },
+      {
+        type: 'minecraft:enchantments',
+        data: {
+          enchantments: [
+            { id: 'looting', level: 3 },
+            { id: 'sharpness', level: 5 },
+          ],
+        },
+      },
+    ],
+  };
+  const swordDifferent: InventoryItemLike = {
+    name: 'netherite_sword',
+    components: [
+      {
+        type: 'minecraft:enchantments',
+        data: { enchantments: [{ id: 'sharpness', level: 4 }] },
+      },
+    ],
+  };
+
+  const fpA = readPresetWeapon(swordA, '下界合金剑');
+  assert.ok(fpA);
+  assert.equal(fpA.displayName, '下界合金剑');
+  assert.equal(matchesPresetWeapon(swordB, fpA), true);
+  assert.equal(matchesPresetWeapon(swordDifferent, fpA), false);
+});
+
+test('runner preset capture, weapon calibration, spot verification, auto-equip, and apply work end to end', async () => {
+  const swordFresh: InventoryItemLike = {
+    name: 'diamond_sword',
+    displayName: '钻石剑',
+    components: [
+      { type: 'minecraft:damage', data: 5 },
+      { type: 'minecraft:enchantments', data: { enchantments: [{ id: 'looting', level: 3 }] } },
+    ],
+  };
+  const swordWorn: InventoryItemLike = {
+    name: 'diamond_sword',
+    displayName: '钻石剑',
+    components: [
+      { type: 'minecraft:damage', data: 320 },
+      { type: 'minecraft:enchantments', data: { enchantments: [{ id: 'looting', level: 3 }] } },
+    ],
+  };
+  const bag: InventoryItemLike[] = [swordWorn];
+  const mock = createMockBot({
+    position: new TestVec3(12, 64, -8),
+    yaw: 1.5,
+    pitch: -0.25,
+    quickBarSlot: 2,
+    heldItem: swordFresh,
+    inventoryItems: bag,
+  });
+  const ac = new AbortController();
+  const ctrl = new ClickController({
+    bot: mock.bot,
+    signal: ac.signal,
+    runAction: (task) => task(ac.signal),
+    describeItem: () => ({ displayName: '掠夺钻石剑' }),
+    fallbackTickMs: 0,
+    leaseProbeMs: 0,
+  });
+
+  // Cannot capture without periodic clicks
+  const emptyCap = await ctrl.handle({ action: 'preset_capture' });
+  assert.equal(emptyCap.ok, false);
+
+  // Start armorstand + use_interval while riding a minecart/vehicle then capture
+  (mock.raw as unknown as { vehicle?: unknown }).vehicle = { id: 99, name: 'minecart' };
+  await ctrl.handle({ action: 'attack_armorstand', interval: 18 });
+  await ctrl.handle({ action: 'use_interval', interval: 20, offhand: true });
+  const cap = await ctrl.handle({ action: 'preset_capture' });
+  assert.equal(cap.ok, true);
+  assert.ok(cap.capture);
+  assert.equal(cap.capture.slot, 2);
+  assert.equal(cap.capture.weapon?.displayName, '掠夺钻石剑');
+  assert.equal(cap.capture.clicks.attack?.target, 'armorstand');
+  assert.equal(cap.capture.clicks.attack?.interval, 18);
+  assert.equal(cap.capture.clicks.use?.offhand, true);
+
+  // Stop and move far away -> apply rejected without changing state
+  await ctrl.handle({ action: 'cancel' });
+  mock.raw.entity.position.set(50, 64, -8);
+  const farApply = await ctrl.handle({
+    action: 'preset_apply',
+    name: '刷怪塔',
+    preset: cap.capture,
+  });
+  assert.equal(farApply.ok, false);
+  assert.match(farApply.message, /1\.5 格内/);
+  assert.equal(ctrl.status().active, false);
+
+  // Move back within 1.5 blocks, unequip sword to empty hand -> auto-equips worn matching sword from bag
+  mock.raw.entity.position.set(12.6, 64, -8);
+  mock.raw.entity.yaw = 0;
+  mock.raw.entity.pitch = 0;
+  mock.raw.heldItem = null;
+  const applied = await ctrl.handle({
+    action: 'preset_apply',
+    name: '刷怪塔',
+    preset: cap.capture,
+  });
+  assert.equal(applied.ok, true);
+  assert.equal(mock.equipped.length, 1);
+  assert.equal(mock.raw.heldItem, swordWorn);
+  assert.equal(mock.raw.entity.yaw, 1.5);
+  assert.equal(mock.raw.entity.pitch, -0.25);
+  assert.equal(applied.status.attack?.target, 'armorstand');
+  assert.equal(applied.status.attack?.interval, 18);
+  assert.equal(applied.status.use?.offhand, true);
+
+  // Weapon calibration rejects non-sword
+  mock.raw.heldItem = { name: 'stick' };
+  const badWeapon = await ctrl.handle({ action: 'preset_read_weapon' });
+  assert.equal(badWeapon.ok, false);
+
+  ctrl.dispose();
+});
+
+test('preset HTTP and Open API v1 routes persist per-bot presets in PostgreSQL when DATABASE_URL is configured', async (t) => {
+  const { config } = await import('../../packages/shared/src/config.js');
+  const cfg = config({ requireToken: false });
+  if (!cfg.databaseUrl) {
+    t.skip('DATABASE_URL not configured');
+    return;
+  }
+  const { randomUUID } = await import('node:crypto');
+  const { database, migrate } = await import('../../apps/api/src/db.js');
+  const pluginsRequire = createRequire(new URL('../package.json', import.meta.url));
+  const Fastify = pluginsRequire('fastify') as () => PluginApi['app'];
+
+  const admin = database(cfg.databaseUrl);
+  const ownerId = randomUUID();
+  const botId = randomUUID();
+  const schema = 'test_clicks_' + ownerId.replaceAll('-', '');
+  await admin.query('CREATE SCHEMA ' + schema);
+  const url = new URL(cfg.databaseUrl);
+  url.searchParams.set('options', '-c search_path=' + schema);
+  const db = database(url.toString());
+  const app = Fastify();
+
+  app.addHook('onRequest', async (req) => {
+    (req as { user?: unknown }).user = { id: ownerId, username: 'xiaodi', is_admin: false };
+  });
+
+  const swordFp = readPresetWeapon({ name: 'diamond_sword' }, '钻石剑')!;
+  const newSwordFp = readPresetWeapon({ name: 'netherite_sword' }, '下界合金剑')!;
+  const sampleStatus = {
+    active: true,
+    attack: { mode: 'interval' as const, interval: 15, offhand: false, target: 'monster' as const, located: true },
+    use: null,
+    paused: false,
+    pausedByWindow: false,
+    pausedByBusy: false,
+    attackPausedByUse: false,
+    aiming: false,
+    reach: 3,
+    hasStoppedPlan: false,
+    stoppedPlan: null,
+    reason: '',
+    summary: '左键：怪物模式 周期 15 tick；右键：停止',
+    compactSummary: '左:怪物定向15tick',
+    updatedAt: new Date().toISOString(),
+  };
+
+  let lastAppliedPreset: unknown = null;
+  const makeApi = (scope: PluginApi['app']): PluginApi => ({
+    app: scope,
+    db,
+    dataDir: '/tmp/clicks-preset-test',
+    authorizeBot: async (id) => {
+      assert.equal(id, botId);
+      return { id };
+    },
+    getConfig: async () => ({ reach: 3, defaultInterval: 20 }) as never,
+    setConfig: async () => {},
+    getBotConfig: async () => ({}) as never,
+    setBotConfig: async () => {},
+    provideService: () => {},
+    getPluginService: () => undefined,
+    position: () => ({ x: 10, y: 64, z: 20 }),
+    async *task() {},
+    command: async (cmd) => {
+      assert.equal(cmd.type, 'plugin');
+      const input = cmd.input as { action: string; preset?: unknown };
+      if (input.action === 'preset_capture') {
+        return {
+          ok: true,
+          result: {
+            ok: true,
+            message: '已采集',
+            status: sampleStatus,
+            capture: {
+              dimension: 'overworld',
+              x: 10,
+              y: 64,
+              z: 20,
+              yaw: 0.5,
+              pitch: -0.1,
+              slot: 0,
+              clicks: { attack: { mode: 'interval', interval: 15, target: 'monster' } },
+              weapon: swordFp,
+            },
+          },
+        };
+      }
+      if (input.action === 'preset_read_weapon') {
+        return {
+          ok: true,
+          result: { ok: true, message: '已识别', status: sampleStatus, weapon: newSwordFp },
+        };
+      }
+      if (input.action === 'preset_apply') {
+        lastAppliedPreset = input.preset;
+        return {
+          ok: true,
+          result: { ok: true, message: '已启动预设', status: sampleStatus },
+        };
+      }
+      return { ok: true, result: { ok: true, message: 'ok', status: sampleStatus } };
+    },
+  });
+
+  try {
+    await migrate(db);
+    await migrateClicksTables(db);
+    await db.query('INSERT INTO users(id,username) VALUES($1,$2)', [ownerId, 'xiaodi']);
+    await db.query("INSERT INTO bots(id,name,owner_id,modules) VALUES($1,$2,$3,'{}'::jsonb)", [
+      botId,
+      'test-bot',
+      ownerId,
+    ]);
+
+    await registerClicksRoutes(makeApi(app));
+    await app.register(async (scope) => {
+      await registerClicksV1Routes(makeApi(scope));
+    }, { prefix: '/api/v1/plugins/clicks' });
+
+    // Save preset via Web route
+    const saved = await app.inject({
+      method: 'POST',
+      url: `/api/plugins/clicks/${botId}/presets`,
+      payload: { name: '猪灵塔1号' },
+    });
+    assert.equal(saved.statusCode, 200, saved.body);
+    assert.equal(saved.json().preset.name, '猪灵塔1号');
+    assert.equal(saved.json().preset.weapon.displayName, '钻石剑');
+
+    // Duplicate name rejected with 409
+    const dup = await app.inject({
+      method: 'POST',
+      url: `/api/plugins/clicks/${botId}/presets`,
+      payload: { name: '猪灵塔1号' },
+    });
+    assert.equal(dup.statusCode, 409);
+
+    // Calibrate weapon updates weapon fingerprint without changing coordinates/clicks
+    const cal = await app.inject({
+      method: 'POST',
+      url: `/api/plugins/clicks/${botId}/presets/${encodeURIComponent('猪灵塔1号')}/calibrate`,
+    });
+    assert.equal(cal.statusCode, 200, cal.body);
+    assert.equal(cal.json().preset.weapon.name, 'netherite_sword');
+    assert.equal(cal.json().preset.clicks.attack.interval, 15);
+
+    // List & start via Open API v1
+    const listV1 = await app.inject({
+      method: 'GET',
+      url: `/api/v1/plugins/clicks/${botId}/presets`,
+    });
+    assert.equal(listV1.statusCode, 200);
+    assert.equal(listV1.json().ok, true);
+    assert.equal(listV1.json().data.presets.length, 1);
+
+    const startV1 = await app.inject({
+      method: 'POST',
+      url: `/api/v1/plugins/clicks/${botId}/presets/${encodeURIComponent('猪灵塔1号')}/start`,
+    });
+    assert.equal(startV1.statusCode, 200);
+    assert.equal(startV1.json().ok, true);
+    assert.ok(lastAppliedPreset);
+
+    // Delete preset
+    const del = await app.inject({
+      method: 'DELETE',
+      url: `/api/plugins/clicks/${botId}/presets/${encodeURIComponent('猪灵塔1号')}`,
+    });
+    assert.equal(del.statusCode, 200);
+    const listAfter = await app.inject({
+      method: 'GET',
+      url: `/api/plugins/clicks/${botId}/presets`,
+    });
+    assert.equal(listAfter.json().presets.length, 0);
+  } finally {
+    await app.close();
+    await db.end();
+    await admin.query('DROP SCHEMA ' + schema + ' CASCADE');
+    await admin.end();
+  }
+});
+
+test('accidental disconnect auto-restores periodic clicks, orientation, and preset sword after reconnect (including inside minecart)', async () => {
+  const store = createMemoryReconnectStore();
+  const swordFresh: InventoryItemLike = {
+    name: 'netherite_sword',
+    displayName: '下界合金剑',
+    components: [
+      { type: 'minecraft:damage', data: 10 },
+      { type: 'minecraft:enchantments', data: { enchantments: [{ id: 'looting', level: 3 }] } },
+    ],
+  };
+  const swordWorn: InventoryItemLike = {
+    name: 'netherite_sword',
+    displayName: '下界合金剑',
+    components: [
+      { type: 'minecraft:damage', data: 260 },
+      { type: 'minecraft:enchantments', data: { enchantments: [{ id: 'looting', level: 3 }] } },
+    ],
+  };
+
+  // First session starts preset (with weapon + custom monster interval + offhand use) while riding minecart
+  const mock1 = createMockBot({
+    position: new TestVec3(20, 70.875, -12),
+    yaw: 2.1,
+    pitch: -0.35,
+    heldItem: swordFresh,
+  });
+  (mock1.raw as unknown as { vehicle?: unknown }).vehicle = { id: 77, name: 'minecart' };
+  const ac1 = new AbortController();
+  const ctrl1 = new ClickController({
+    bot: mock1.bot,
+    signal: ac1.signal,
+    runAction: (task) => task(ac1.signal),
+    reconnectKey: 'bot-reconnect-1',
+    reconnectStore: store,
+    reconnectDelayMs: 0,
+    fallbackTickMs: 0,
+    leaseProbeMs: 0,
+  });
+
+  const weapon = readPresetWeapon(swordFresh, '掠夺合金剑')!;
+  const applied = await ctrl1.handle({
+    action: 'preset_apply',
+    name: '刷怪点',
+    preset: {
+      dimension: 'overworld',
+      x: 20,
+      y: 70.875,
+      z: -12,
+      yaw: 2.1,
+      pitch: -0.35,
+      slot: 0,
+      weapon,
+      clicks: {
+        attack: { mode: 'interval', interval: 14, target: 'monster' },
+        use: { mode: 'interval', interval: 25, offhand: true },
+      },
+    },
+  });
+  assert.equal(applied.ok, true);
+
+  // Accidental server disconnect triggers end('socketClosed') then host dispose
+  mock1.raw.emit('end', 'socketClosed');
+  ctrl1.dispose();
+
+  // Reconnect session spawns at same spot (still in minecart), empty hand but worn matching sword in inventory
+  const mock2 = createMockBot({
+    position: new TestVec3(20.4, 70.875, -12.3),
+    yaw: 0,
+    pitch: 0,
+    heldItem: null,
+    inventoryItems: [swordWorn],
+  });
+  (mock2.raw as unknown as { vehicle?: unknown }).vehicle = { id: 78, name: 'minecart' };
+  const ac2 = new AbortController();
+  const ctrl2 = new ClickController({
+    bot: mock2.bot,
+    signal: ac2.signal,
+    runAction: (task) => task(ac2.signal),
+    reconnectKey: 'bot-reconnect-1',
+    reconnectStore: store,
+    reconnectDelayMs: 0,
+    fallbackTickMs: 0,
+    leaseProbeMs: 0,
+  });
+
+  await ctrl2.scheduleReconnectRecovery();
+  const st = ctrl2.status();
+  assert.equal(st.active, true);
+  assert.equal(st.attack?.target, 'monster');
+  assert.equal(st.attack?.interval, 14);
+  assert.equal(st.attack?.located, true);
+  assert.equal(st.use?.interval, 25);
+  assert.equal(st.use?.offhand, true);
+  assert.equal(mock2.raw.heldItem, swordWorn);
+  assert.equal(mock2.equipped.length, 1);
+  assert.equal(mock2.raw.entity.yaw, 2.1);
+  assert.equal(mock2.raw.entity.pitch, -0.35);
+  assert.match(st.reason, /掉线重连后已校验武器/);
+
+  ctrl2.dispose();
+});
+
+test('reconnect falls back to resumable stoppedPlan when moved away or sword missing', async () => {
+  const store = createMemoryReconnectStore();
+  const sword = readPresetWeapon({ name: 'diamond_sword' }, '钻石剑')!;
+
+  // Case 1: Reconnect spawns in lobby far away -> does not blindly click, saves stoppedPlan
+  store.save('bot-moved', {
+    dimension: 'overworld',
+    x: 100,
+    y: 64,
+    z: 100,
+    yaw: 1.2,
+    pitch: 0.1,
+    clicks: { attack: { mode: 'interval', interval: 20, target: 'armorstand' } },
+    savedAt: new Date().toISOString(),
+  });
+  const mockFar = createMockBot({ position: new TestVec3(0, 64, 0) });
+  const acFar = new AbortController();
+  const ctrlFar = new ClickController({
+    bot: mockFar.bot,
+    signal: acFar.signal,
+    runAction: (task) => task(acFar.signal),
+    reconnectKey: 'bot-moved',
+    reconnectStore: store,
+    reconnectDelayMs: 0,
+    fallbackTickMs: 0,
+    leaseProbeMs: 0,
+  });
+  await ctrlFar.scheduleReconnectRecovery();
+  assert.equal(ctrlFar.status().active, false);
+  assert.equal(ctrlFar.status().hasStoppedPlan, true);
+  assert.match(ctrlFar.status().reason, /偏离原挂机点/);
+  ctrlFar.dispose();
+
+  // Case 2: Reconnect at spot but matching sword missing -> saves stoppedPlan with weapon, then resumes after obtaining sword
+  store.save('bot-no-sword', {
+    dimension: 'overworld',
+    x: 10,
+    y: 64,
+    z: 10,
+    yaw: 0.5,
+    pitch: -0.2,
+    weapon: sword,
+    clicks: { attack: { mode: 'interval', interval: 16 } },
+    savedAt: new Date().toISOString(),
+  });
+  const mockNoSword = createMockBot({
+    position: new TestVec3(10.2, 64, 10.1),
+    heldItem: { name: 'stick' },
+    inventoryItems: [{ name: 'stick' }],
+  });
+  const acNoSword = new AbortController();
+  const ctrlNoSword = new ClickController({
+    bot: mockNoSword.bot,
+    signal: acNoSword.signal,
+    runAction: (task) => task(acNoSword.signal),
+    reconnectKey: 'bot-no-sword',
+    reconnectStore: store,
+    reconnectDelayMs: 0,
+    fallbackTickMs: 0,
+    leaseProbeMs: 0,
+  });
+  await ctrlNoSword.scheduleReconnectRecovery();
+  assert.equal(ctrlNoSword.status().active, false);
+  assert.equal(ctrlNoSword.status().hasStoppedPlan, true);
+  assert.equal(ctrlNoSword.status().stoppedPlan?.weapon?.name, 'diamond_sword');
+  assert.match(ctrlNoSword.status().reason, /找不到与预设匹配的/);
+
+  // Later player gives sword back -> manual resume auto-equips sword and resumes
+  const realSword: InventoryItemLike = { name: 'diamond_sword', displayName: '钻石剑' };
+  mockNoSword.raw.inventory.items = () => [realSword];
+  const resumed = await ctrlNoSword.handle({ action: 'resume' });
+  assert.equal(resumed.ok, true);
+  assert.equal(mockNoSword.raw.heldItem, realSword);
+  assert.equal(ctrlNoSword.status().active, true);
+  ctrlNoSword.dispose();
+});
+
+test('intentional stop, control lease loss, and single clicks never auto-resume on reconnect', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'clicks-reconnect-test-'));
+  try {
+    const store1 = createFileReconnectStore(dir);
+
+    // 1. Intentional platform stop clears file store
+    const mockStop = createMockBot({ position: new TestVec3(5, 64, 5) });
+    const acStop = new AbortController();
+    const ctrlStop = new ClickController({
+      bot: mockStop.bot,
+      signal: acStop.signal,
+      runAction: (task) => task(acStop.signal),
+      reconnectKey: 'bot-file-1',
+      reconnectStore: store1,
+      reconnectDelayMs: 0,
+      fallbackTickMs: 0,
+      leaseProbeMs: 0,
+    });
+    await ctrlStop.handle({ action: 'attack_interval', interval: 10 });
+    mockStop.raw.emit('end', 'Stopped by platform');
+    ctrlStop.dispose();
+    assert.equal(createFileReconnectStore(dir).load('bot-file-1'), null);
+
+    // 2. Control lease loss (API disconnected 7s) clears file store
+    const mockLease = createMockBot({ position: new TestVec3(5, 64, 5) });
+    const acLease = new AbortController();
+    let controlAlive = true;
+    const ctrlLease = new ClickController({
+      bot: mockLease.bot,
+      signal: acLease.signal,
+      runAction: async (task) => {
+        if (!controlAlive) throw new Error('Bot 或控制连接尚未就绪');
+        return task(acLease.signal);
+      },
+      reconnectKey: 'bot-file-2',
+      reconnectStore: store1,
+      reconnectDelayMs: 0,
+      fallbackTickMs: 0,
+      leaseProbeMs: 0,
+    });
+    await ctrlLease.handle({ action: 'use_interval', interval: 1, offhand: false });
+    controlAlive = false;
+    await ctrlLease.stepTickForTest();
+    assert.equal(ctrlLease.status().active, false);
+    assert.equal(createFileReconnectStore(dir).load('bot-file-2'), null);
+    ctrlLease.dispose();
+
+    // 3. Single click never persists reconnect recovery
+    const mockOnce = createMockBot({ position: new TestVec3(5, 64, 5) });
+    const acOnce = new AbortController();
+    const ctrlOnce = new ClickController({
+      bot: mockOnce.bot,
+      signal: acOnce.signal,
+      runAction: (task) => task(acOnce.signal),
+      reconnectKey: 'bot-file-3',
+      reconnectStore: store1,
+      reconnectDelayMs: 0,
+      fallbackTickMs: 0,
+      leaseProbeMs: 0,
+    });
+    await ctrlOnce.handle({ action: 'attack_once' });
+    mockOnce.raw.emit('end', 'socketClosed');
+    ctrlOnce.dispose();
+    assert.equal(createFileReconnectStore(dir).load('bot-file-3'), null);
+
+    // 4. Cross-process file persistence survives new store instance and waits for first heartbeat
+    const mockCrash = createMockBot({ position: new TestVec3(8, 70, -4), yaw: 0.9, pitch: -0.1 });
+    const acCrash = new AbortController();
+    const ctrlCrash = new ClickController({
+      bot: mockCrash.bot,
+      signal: acCrash.signal,
+      runAction: (task) => task(acCrash.signal),
+      reconnectKey: 'bot-file-4',
+      reconnectStore: createFileReconnectStore(dir),
+      reconnectDelayMs: 0,
+      fallbackTickMs: 0,
+      leaseProbeMs: 0,
+    });
+    await ctrlCrash.handle({ action: 'attack_armorstand', interval: 22 });
+    mockCrash.raw.emit('end', 'keepAliveError');
+    ctrlCrash.dispose();
+
+    // Simulate new child process creating fresh store instance; first runAction fails until heartbeat arrives
+    const mockRespawn = createMockBot({ position: new TestVec3(8.1, 70, -4.1), yaw: 0, pitch: 0 });
+    const acRespawn = new AbortController();
+    let calls = 0;
+    const ctrlRespawn = new ClickController({
+      bot: mockRespawn.bot,
+      signal: acRespawn.signal,
+      runAction: async (task) => {
+        calls++;
+        if (calls === 1) throw new Error('Bot 或控制连接尚未就绪');
+        return task(acRespawn.signal);
+      },
+      reconnectKey: 'bot-file-4',
+      reconnectStore: createFileReconnectStore(dir),
+      reconnectDelayMs: 0,
+      reconnectRetryMs: 5,
+      reconnectMaxRetries: 3,
+      fallbackTickMs: 0,
+      leaseProbeMs: 0,
+    });
+    await ctrlRespawn.scheduleReconnectRecovery();
+    assert.equal(calls, 2);
+    assert.equal(ctrlRespawn.status().active, true);
+    assert.equal(ctrlRespawn.status().attack?.target, 'armorstand');
+    assert.equal(ctrlRespawn.status().attack?.interval, 22);
+    assert.equal(mockRespawn.raw.entity.yaw, 0.9);
+    ctrlRespawn.dispose();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
