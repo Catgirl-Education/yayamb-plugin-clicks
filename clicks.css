@@ -102,6 +102,19 @@
   color: var(--text);
 }
 
+.clicks-saved-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.clicks-inline-resume {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 0.78rem;
+}
+
 /* 双栏对称控制台 */
 .clicks-grid {
   display: grid;
@@ -157,7 +170,10 @@
   color: #5c6075;
   font-size: 0.84rem;
   font-weight: 550;
-  transition: background 0.15s, color 0.15s, box-shadow 0.15s;
+  transition:
+    background 0.15s,
+    color 0.15s,
+    box-shadow 0.15s;
   white-space: nowrap;
 }
 

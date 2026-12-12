@@ -13,7 +13,8 @@ import {
   type ClickMode,
   type ClickPresetData,
   type ClickStatusSnapshot,
-  type PresetRepeatedClicks,
+  type ClicksControlCommand,
+  type SavedRepeatedClicks,
   type RunnerClickCommand,
   type SavedClickPlanSummary,
 } from './model.js';
@@ -42,6 +43,8 @@ type InternalAction = {
   noteTriggered?: boolean;
   monster?: ClickEntity | true;
   located?: boolean;
+  fromPreset?: boolean;
+  usesWeapon?: boolean;
 };
 
 type BotClientLike = {
@@ -52,7 +55,7 @@ const BUSY_ERROR_RE = /正忙|正在执行动作|背包正在操作/;
 const DISCONNECTED_CONTROL_RE = /控制连接尚未就绪|控制后端已断开|Bot 或控制连接尚未就绪/;
 const FALLBACK_TICK_MS = 50;
 const PHYSICS_STALE_MS = 150;
-const LEASE_PROBE_MS = 2000;
+const LEASE_PROBE_MS = 1000;
 const RECONNECT_DELAY_MS = 500;
 const RECONNECT_RETRY_MS = 500;
 const RECONNECT_MAX_RETRIES = 6;
@@ -72,20 +75,6 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
     timer.unref?.();
     signal.addEventListener('abort', onAbort, { once: true });
   });
-}
-
-function toStoppedPlan(plan: ReconnectRecoveryPlan): SavedClickPlanSummary {
-  return {
-    ...(plan.clicks.attack ? { attack: { ...plan.clicks.attack } } : {}),
-    ...(plan.clicks.use ? { use: { ...plan.clicks.use } } : {}),
-    dimension: plan.dimension,
-    x: plan.x,
-    y: plan.y,
-    z: plan.z,
-    yaw: plan.yaw,
-    pitch: plan.pitch,
-    ...(plan.weapon ? { weapon: { ...plan.weapon } } : {}),
-  };
 }
 
 function isBusyError(error: unknown): boolean {
@@ -112,6 +101,8 @@ export type ClickControllerOptions = {
   trace?: (message: string) => void;
   describeItem?: DescribeItemFn;
   reach?: number;
+  launchId?: string;
+  pluginEpoch?: number;
   leaseProbeMs?: number;
   fallbackTickMs?: number;
   reconnectKey?: string;
@@ -137,6 +128,8 @@ export class ClickController {
   private readonly describeItem?: DescribeItemFn;
   private readonly leaseProbeMs: number;
   private readonly fallbackTickMs: number;
+  private readonly launchId?: string;
+  private readonly pluginEpoch?: number;
   private readonly reconnectKey: string;
   private readonly reconnectStore?: ReconnectStore;
   private readonly reconnectDelayMs: number;
@@ -144,12 +137,20 @@ export class ClickController {
   private readonly reconnectMaxRetries: number;
 
   private reach: number;
+  private reachSyncedFromApi = false;
   private actions: Partial<Record<ClickButton, InternalAction>> = {};
   private stoppedPlan: SavedClickPlanSummary | null = null;
+  private stoppedPlanEpoch = 0;
+  private sessionEpoch = 0;
+  private controlEpoch = 0;
+  private anchorSpot: { dimension: string; x: number; y: number; z: number } | null = null;
+  private anchorLook: { yaw: number; pitch: number } | null = null;
+  private activeSlot: number | undefined;
   private activeWeapon: ReconnectRecoveryPlan['weapon'];
   private runningSnapshot: ReconnectRecoveryPlan | null = null;
   private pendingReconnect: ReconnectRecoveryPlan | null = null;
   private preserveReconnectOnDispose = false;
+  private connectionEnded = false;
   private ownUse = false;
   private pausedByWindow = false;
   private pausedByBusy = false;
@@ -169,6 +170,8 @@ export class ClickController {
     this.trace = options.trace;
     this.describeItem = options.describeItem;
     this.reach = options.reach ?? DEFAULT_CLICK_REACH;
+    this.launchId = options.launchId;
+    this.pluginEpoch = options.pluginEpoch;
     this.leaseProbeMs = options.leaseProbeMs ?? LEASE_PROBE_MS;
     this.fallbackTickMs = options.fallbackTickMs ?? FALLBACK_TICK_MS;
     this.reconnectKey = options.reconnectKey ?? this.deriveBotKey(options.bot);
@@ -202,19 +205,91 @@ export class ClickController {
     this.dispose();
   };
 
+  private get sessionEnded(): boolean {
+    return this.disposed || this.connectionEnded || this.signal.aborted;
+  }
+
   setReach(reach: number): void {
+    if (this.sessionEnded) return;
     if (Number.isFinite(reach) && reach >= 1 && reach <= 6) {
+      const changed = this.reach !== reach;
       this.reach = reach;
+      if (changed && this.isActive()) {
+        this.syncRunningSnapshot(true);
+      }
+      // 收到有效 API reach 时，同步原地更新 pendingReconnect 并持久化，保持对象引用身份不变。
+      if (
+        this.pendingReconnect &&
+        this.reachSyncedFromApi &&
+        this.pendingReconnect.reach !== reach
+      ) {
+        this.pendingReconnect.reach = reach;
+        this.reconnectStore?.save(this.reconnectKey, this.pendingReconnect);
+      }
     }
+  }
+
+  private get isPresetGuarded(): boolean {
+    return Boolean(this.actions.attack?.fromPreset || this.actions.use?.fromPreset);
+  }
+
+  private get hasWeaponBoundAction(): boolean {
+    return Boolean(this.actions.attack?.usesWeapon || this.actions.use?.usesWeapon);
   }
 
   isActive(): boolean {
     return Boolean(this.actions.attack || this.actions.use);
   }
 
+  private isRuntimeLiteMode(): boolean {
+    return (
+      typeof this.bot.blockAt !== 'function' ||
+      typeof (this.bot.world as { raycast?: unknown } | undefined)?.raycast !== 'function'
+    );
+  }
+
+  private readValidQuickBarSlot(): number | undefined {
+    const slot = this.bot.quickBarSlot;
+    return Number.isInteger(slot) && slot >= 0 && slot <= 8 ? slot : undefined;
+  }
+
+  private readCurrentSpot(): { dimension: string; x: number; y: number; z: number } | null {
+    const pos = this.bot.entity?.position;
+    const dimension = this.bot.game?.dimension;
+    if (!pos || !dimension || ![pos.x, pos.y, pos.z].every(Number.isFinite)) return null;
+    return { dimension, x: pos.x, y: pos.y, z: pos.z };
+  }
+
+  /** 受限非独占控制通道（在 RunnerPlugin.control 内调用，不占用全局 withPluginAction 互斥锁）。 */
+  handleControl(request: ClicksControlCommand, reach?: number): ClickActionResult {
+    if (reach !== undefined && Number.isFinite(reach) && reach >= 1 && reach <= 6) {
+      this.reachSyncedFromApi = true;
+      this.setReach(reach);
+    }
+    switch (request.action) {
+      case 'status':
+        return { ok: true, message: this.status().summary, status: this.status() };
+      case 'attack_stop':
+        return this.stop('attack', request.remember ?? true);
+      case 'use_stop':
+        return this.stop('use', request.remember ?? true);
+      case 'pause':
+        return this.pauseAll();
+      case 'cancel':
+        return this.cancelAll();
+    }
+  }
+
   /** 统一指令入口（在 RunnerPlugin.execute 内调用，此时已处于 withPluginAction 锁内）。 */
-  async handle(request: RunnerClickCommand, reach?: number): Promise<ClickActionResult> {
-    if (reach !== undefined) this.setReach(reach);
+  async handle(
+    request: RunnerClickCommand,
+    reach?: number,
+    taskSignal?: AbortSignal,
+  ): Promise<ClickActionResult> {
+    if (reach !== undefined && Number.isFinite(reach) && reach >= 1 && reach <= 6) {
+      this.reachSyncedFromApi = true;
+      this.setReach(reach);
+    }
     switch (request.action) {
       case 'status':
         return { ok: true, message: this.status().summary, status: this.status() };
@@ -237,7 +312,7 @@ export class ClickController {
       case 'pause':
         return this.pauseAll();
       case 'resume':
-        return this.resumeStopped();
+        return this.resumeStopped(taskSignal);
       case 'cancel':
         return this.cancelAll();
       case 'preset_capture':
@@ -245,15 +320,15 @@ export class ClickController {
       case 'preset_read_weapon':
         return this.readHeldWeapon();
       case 'preset_apply':
-        return this.applyPreset(request.preset, request.name);
+        return this.applyPreset(request.preset, request.name, taskSignal);
     }
   }
 
   /** 对当前连接做前置能力与状态检查。 */
   private checkReadyForClick(): string | null {
-    if (this.disposed || this.signal.aborted) return '插件会话已结束';
+    if (this.sessionEnded) return '插件会话已结束';
     if (!this.bot.entity?.position) return 'Bot 尚未完全进入世界';
-    if (typeof this.bot.blockAt !== 'function' || typeof (this.bot.world as { raycast?: unknown } | undefined)?.raycast !== 'function') {
+    if (this.isRuntimeLiteMode()) {
       return '当前 Bot 已开启轻量挂机模式（缺少地形与射线能力），请关闭轻量模式并重启 Bot 后再使用左右键插件';
     }
     if (typeof this.bot.health === 'number' && this.bot.health <= 0) return 'Bot 当前处于死亡状态';
@@ -271,6 +346,13 @@ export class ClickController {
     }
     const blocked = this.checkReadyForClick();
     if (blocked) return { ok: false, message: blocked, status: this.status() };
+    if (button === 'use' && this.actions.attack?.armorStand) {
+      return {
+        ok: false,
+        message: '盔甲架模式下右键模式不可用，请先停止左键盔甲架模式',
+        status: this.status(),
+      };
+    }
 
     try {
       this.releaseUse();
@@ -313,7 +395,11 @@ export class ClickController {
         };
       }
       if (triggered) {
-        return { ok: true, message: `已使用${handLabel}手持物品（下一 tick 松手）`, status: this.status() };
+        return {
+          ok: true,
+          message: `已使用${handLabel}手持物品（下一 tick 松手）`,
+          status: this.status(),
+        };
       }
       return {
         ok: true,
@@ -352,12 +438,27 @@ export class ClickController {
     const blocked = this.checkReadyForClick();
     if (blocked) return { ok: false, message: blocked, status: this.status() };
 
-    if (button === 'use') this.releaseUse();
-    if (button === 'attack') {
-      this.aiming = false;
-      this.activeWeapon = undefined;
+    if (button === 'use' && this.actions.attack?.armorStand) {
+      return {
+        ok: false,
+        message: '盔甲架模式下右键模式不可用，请先停止左键盔甲架模式',
+        status: this.status(),
+      };
+    }
+    if (button === 'attack' && initial?.armorStand && this.actions.use) {
+      return {
+        ok: false,
+        message: '右键模式运行中，无法开启盔甲架模式，请先停止右键',
+        status: this.status(),
+      };
     }
 
+    if (button === 'use' || initial?.armorStand) this.releaseUse();
+    if (button === 'attack') {
+      this.aiming = false;
+    }
+
+    const wasIdle = !this.isActive();
     const period = mode === 'interval' ? interval : 1;
     this.actions[button] = {
       mode,
@@ -368,6 +469,25 @@ export class ClickController {
       monster: initial?.monster,
       located: initial?.located,
     };
+    if (!this.isPresetGuarded) {
+      this.anchorLook = null;
+    }
+    if (!this.hasWeaponBoundAction) {
+      this.activeWeapon = undefined;
+    }
+    if (mode === 'interval') {
+      if (wasIdle) {
+        // 新一轮手动周期开始时作废上一轮旧暂停计划，防止跨轮续上把受保护预设迁移到别处。
+        this.stoppedPlan = null;
+        this.stoppedPlanEpoch = 0;
+        this.sessionEpoch += 1;
+        this.anchorSpot = this.readCurrentSpot();
+        this.anchorLook = null;
+      } else if (!this.anchorSpot) {
+        this.anchorSpot = this.readCurrentSpot();
+      }
+      this.activeSlot = this.readValidQuickBarSlot();
+    }
     this.pendingReconnect = null;
     this.reason = '';
     this.pausedByBusy = false;
@@ -397,7 +517,11 @@ export class ClickController {
   }
 
   startMonster(interval = DEFAULT_MONSTER_INTERVAL): ClickActionResult {
-    if (!Number.isInteger(interval) || interval < MIN_CLICK_INTERVAL || interval > MAX_CLICK_INTERVAL) {
+    if (
+      !Number.isInteger(interval) ||
+      interval < MIN_CLICK_INTERVAL ||
+      interval > MAX_CLICK_INTERVAL
+    ) {
       return {
         ok: false,
         message: `参数无效：间隔必须为 ${MIN_CLICK_INTERVAL}–${MAX_CLICK_INTERVAL} tick`,
@@ -440,49 +564,154 @@ export class ClickController {
   }
 
   stop(button: ClickButton, remember = true): ClickActionResult {
-    const saved = remember ? this.rememberStopped(button) : false;
-    this.pendingReconnect = null;
+    this.controlEpoch += 1;
+    const saved = remember && this.rememberStopped(button);
+    const side = button === 'attack' ? '左键' : '右键';
+    const message = `已停止${side}${saved ? '（已保留记录，可续上操作）' : ''}`;
+    const pending = this.pendingReconnect;
+    if (pending) {
+      // 恢复任务在等待或转头期间仍持有同一个计划对象，提交时只读取剩余侧。
+      delete pending.clicks[button];
+      const remaining = pending.clicks.attack ?? pending.clicks.use;
+      if (remaining) {
+        if (!remaining.usesWeapon) delete pending.weapon;
+        if (!remaining.fromPreset) delete pending.presetGuarded;
+        this.reconnectStore?.save(this.reconnectKey, pending);
+      } else {
+        this.clearReconnectPlan();
+      }
+      this.trace?.(`[clicks] ${message}`);
+      return { ok: true, message, status: this.status() };
+    }
     if (button === 'attack') {
       this.aiming = false;
-      this.activeWeapon = undefined;
     }
     if (button === 'use') this.releaseUse();
     delete this.actions[button];
+    if (!this.isPresetGuarded) {
+      this.anchorLook = null;
+    }
+    if (!this.hasWeaponBoundAction) {
+      this.activeWeapon = undefined;
+    }
+    if (!this.isActive()) {
+      this.anchorSpot = null;
+      this.anchorLook = null;
+      this.activeSlot = undefined;
+      this.activeWeapon = undefined;
+    }
     this.syncRunningSnapshot(true);
     if (!this.isActive() && !this.ownUse) this.detach();
-    const side = button === 'attack' ? '左键' : '右键';
-    const message = `已停止${side}${saved ? '（已保留记录，可续上操作）' : ''}`;
     this.trace?.(`[clicks] ${message}`);
     return { ok: true, message, status: this.status() };
   }
 
   pauseAll(): ClickActionResult {
+    this.controlEpoch += 1;
     const saved = this.rememberStopped();
+    const pausedRecovering = !this.isActive() && Boolean(this.pendingReconnect);
     this.clearRunningActions();
     this.activeWeapon = undefined;
+    this.activeSlot = undefined;
+    this.anchorSpot = null;
+    this.anchorLook = null;
     this.clearReconnectPlan();
-    const message = saved ? '已暂停操作（已保留周期动作，可续上操作）' : '已停止当前操作';
+    const message = pausedRecovering
+      ? '已暂停自动恢复（已保留动作，可续上操作）'
+      : saved
+        ? '已暂停操作（已保留周期动作，可续上操作）'
+        : '已停止当前操作';
     this.trace?.(`[clicks] ${message}`);
     return { ok: true, message, status: this.status() };
   }
 
   cancelAll(): ClickActionResult {
+    this.controlEpoch += 1;
     this.clearRunningActions();
     this.stoppedPlan = null;
+    this.stoppedPlanEpoch = 0;
     this.activeWeapon = undefined;
+    this.activeSlot = undefined;
+    this.anchorSpot = null;
+    this.anchorLook = null;
     this.clearReconnectPlan();
     this.reason = '';
     this.trace?.('[clicks] 已取消操作并清除保留记录');
     return { ok: true, message: '已取消操作并清除保留记录', status: this.status() };
   }
 
-  async resumeStopped(): Promise<ClickActionResult> {
+  private stopAfterFailedTransition(
+    baseMessage: string,
+    hadActive: boolean,
+    mutatedItem: boolean,
+    mutatedLook: boolean,
+    prevSlot: number | undefined,
+  ): ClickActionResult {
+    // 连接结束后，同一存档键可能已经由下一次连接接管。
+    if (this.sessionEnded) return { ok: false, message: baseMessage, status: this.status() };
+    // 只要朝向或手持物品已经变更且原会话有运行中动作（含部分清理后抛错），必须彻底停止并清理存档以防误点或旧快照复活。
+    if ((this.isActive() || hadActive) && (mutatedItem || mutatedLook)) {
+      if (!mutatedItem && prevSlot !== undefined && this.bot.quickBarSlot !== prevSlot) {
+        try {
+          this.bot.setQuickBarSlot(prevSlot);
+        } catch {
+          // Best-effort restore slot before stopping active actions.
+        }
+      }
+      this.clearRunningActions(!this.connectionEnded);
+      this.activeWeapon = undefined;
+      this.activeSlot = undefined;
+      this.anchorSpot = null;
+      this.anchorLook = null;
+      this.clearReconnectPlan();
+      const msg = `${baseMessage}；因朝向或手持物品已变更且无法可靠还原，已停止原操作以防误点`;
+      this.reason = msg;
+      this.trace?.(`[clicks] ${msg}`);
+      return { ok: false, message: msg, status: this.status() };
+    }
+    if (!this.isActive() && hadActive) {
+      this.activeWeapon = undefined;
+      this.activeSlot = undefined;
+      this.anchorSpot = null;
+      this.anchorLook = null;
+      this.clearReconnectPlan();
+    }
+    return { ok: false, message: baseMessage, status: this.status() };
+  }
+
+  async resumeStopped(taskSignal?: AbortSignal): Promise<ClickActionResult> {
     const plan = this.stoppedPlan;
     if (!plan) {
       return { ok: false, message: '没有可续上的已暂停动作', status: this.status() };
     }
+    if (this.pendingReconnect) {
+      return { ok: false, message: '另一侧正在自动恢复，请稍后再续上', status: this.status() };
+    }
+    if (taskSignal?.aborted) {
+      return { ok: false, message: '续上操作已取消', status: this.status() };
+    }
     const blocked = this.checkReadyForClick();
     if (blocked) return { ok: false, message: blocked, status: this.status() };
+
+    if (this.isActive() && this.stoppedPlanEpoch !== this.sessionEpoch) {
+      return {
+        ok: false,
+        message: '已保留动作属于上一轮操作，请先暂停或取消当前操作后再续上',
+        status: this.status(),
+      };
+    }
+
+    const nextAttackIsArmorStand = Boolean(
+      plan.attack ? plan.attack.target === 'armorstand' : this.actions.attack?.armorStand,
+    );
+    const nextHasUse = Boolean(plan.use || this.actions.use);
+    if (nextAttackIsArmorStand && nextHasUse) {
+      return {
+        ok: false,
+        message: '盔甲架模式下右键模式不可用，无法合并续上',
+        status: this.status(),
+      };
+    }
 
     if (!this.atPlan(plan)) {
       return {
@@ -492,57 +721,134 @@ export class ClickController {
       };
     }
 
+    const startControlEpoch = this.controlEpoch;
+    const hadActive = this.isActive();
+    const prevSlot = this.readValidQuickBarSlot();
+    let mutatedItem = false;
+    let mutatedLook = false;
+
+    const canStillResume = (): boolean =>
+      !this.sessionEnded &&
+      !taskSignal?.aborted &&
+      this.controlEpoch === startControlEpoch &&
+      (typeof this.bot.health !== 'number' || this.bot.health > 0) &&
+      this.bot.game?.gameMode !== 'spectator' &&
+      !this.bot.currentWindow &&
+      (!this.bot.usingHeldItem || this.ownUse) &&
+      this.atPlan(plan);
+
     try {
-      const weapon = plan.attack ? plan.weapon : undefined;
-      if (weapon) {
-        if (!isPresetWeapon(weapon)) {
-          return { ok: false, message: '已保留动作的武器指纹无效，请重新启动预设', status: this.status() };
-        }
-        const equipErr = await this.ensureMatchedWeapon(weapon);
-        if (equipErr) {
-          return { ok: false, message: equipErr, status: this.status() };
-        }
-        if (this.disposed || this.signal.aborted || !this.atPlan(plan)) {
-          return { ok: false, message: '装备武器期间状态或位置已变化，已取消续上', status: this.status() };
-        }
-      } else {
-        this.releaseUse();
-      }
-      await this.bot.look(plan.yaw, plan.pitch, true);
-      if (this.disposed || this.signal.aborted) {
-        return { ok: false, message: '恢复朝向期间连接已断开', status: this.status() };
-      }
-      if (!this.atPlan(plan)) {
-        return { ok: false, message: '恢复朝向后位置已偏离暂停点，已取消续上', status: this.status() };
-      }
-      if (weapon && !matchesPresetWeapon(this.bot.heldItem as InventoryItemLike | null | undefined, weapon)) {
+      const activeWeapon = this.hasWeaponBoundAction ? this.activeWeapon : undefined;
+      if (
+        activeWeapon &&
+        plan.weapon &&
+        (plan.weapon.name !== activeWeapon.name ||
+          plan.weapon.fingerprint !== activeWeapon.fingerprint)
+      ) {
         return {
           ok: false,
-          message: `已取消续上：主手武器与「${weaponDisplayLabel(weapon)}」不匹配`,
+          message: '已暂停动作和运行中动作绑定的物品不同，无法同时续上',
           status: this.status(),
         };
       }
+      const weapon = plan.weapon ?? activeWeapon;
+      if (weapon) {
+        if (!isPresetWeapon(weapon)) {
+          return {
+            ok: false,
+            message: '已保留动作的武器指纹无效，请重新启动预设',
+            status: this.status(),
+          };
+        }
+        const held = this.bot.heldItem as InventoryItemLike | null | undefined;
+        if (!matchesPresetWeapon(held, weapon)) {
+          const items = (this.bot.inventory?.items?.() ?? []) as InventoryItemLike[];
+          const matched = items.find((item) => matchesPresetWeapon(item, weapon));
+          if (!matched) {
+            return {
+              ok: false,
+              message: `背包和快捷栏找不到与预设匹配的「${weaponDisplayLabel(weapon)}」`,
+              status: this.status(),
+            };
+          }
+          mutatedItem = true;
+          this.releaseUse();
+          await this.bot.equip(matched as never, 'hand');
+          if (!canStillResume()) {
+            return this.stopAfterFailedTransition(
+              '装备武器期间状态、位置或控制连接已变化，已取消续上',
+              hadActive,
+              mutatedItem,
+              mutatedLook,
+              prevSlot,
+            );
+          }
+          if (
+            !matchesPresetWeapon(this.bot.heldItem as InventoryItemLike | null | undefined, weapon)
+          ) {
+            return this.stopAfterFailedTransition(
+              `已取消续上：主手武器与「${weaponDisplayLabel(weapon)}」不匹配`,
+              hadActive,
+              mutatedItem,
+              mutatedLook,
+              prevSlot,
+            );
+          }
+        }
+      }
+
+      mutatedLook = true;
+      const look = this.anchorLook ?? plan;
+      await this.bot.look(look.yaw, look.pitch, true);
+      if (!canStillResume()) {
+        return this.stopAfterFailedTransition(
+          '恢复朝向期间状态、位置或控制连接已变化，已取消续上',
+          hadActive,
+          mutatedItem,
+          mutatedLook,
+          prevSlot,
+        );
+      }
+      if (
+        weapon &&
+        !matchesPresetWeapon(this.bot.heldItem as InventoryItemLike | null | undefined, weapon)
+      ) {
+        return this.stopAfterFailedTransition(
+          `已取消续上：主手武器与「${weaponDisplayLabel(weapon)}」不匹配`,
+          hadActive,
+          mutatedItem,
+          mutatedLook,
+          prevSlot,
+        );
+      }
+
+      // 全部异步校验通过后再同步切槽位并提交新状态，避免失败时污染旧动作。
+      this.releaseUse();
+      if (!weapon && plan.slot !== undefined) {
+        mutatedItem = true;
+        this.bot.setQuickBarSlot(plan.slot);
+      }
       this.pendingReconnect = null;
-      if (plan.attack) {
-        this.actions.attack = {
-          mode: 'interval',
-          interval: plan.attack.interval,
-          remaining: plan.attack.interval,
-          offhand: false,
-          armorStand: plan.attack.target === 'armorstand' || undefined,
-          monster: plan.attack.target === 'monster' ? true : undefined,
-          located: plan.attack.target === 'monster' || undefined,
+      if (!hadActive) {
+        this.sessionEpoch += 1;
+      }
+      const guarded = Boolean(plan.presetGuarded);
+      this.restoreActions(plan);
+      this.activeWeapon = this.hasWeaponBoundAction ? weapon : undefined;
+      this.stoppedPlan = null;
+      this.stoppedPlanEpoch = 0;
+      if (guarded || !this.anchorSpot) {
+        this.anchorSpot = {
+          dimension: plan.dimension,
+          x: plan.x,
+          y: plan.y,
+          z: plan.z,
         };
       }
-      if (plan.use) {
-        this.actions.use = {
-          mode: 'interval',
-          interval: plan.use.interval,
-          remaining: plan.use.interval,
-          offhand: plan.use.offhand,
-        };
+      if (guarded) {
+        this.anchorLook = { yaw: plan.yaw, pitch: plan.pitch };
       }
-      this.activeWeapon = weapon;
+      this.activeSlot = this.readValidQuickBarSlot() ?? plan.slot;
       this.reason = '';
       this.pausedByBusy = false;
       this.syncRunningSnapshot(true);
@@ -554,12 +860,20 @@ export class ClickController {
       return { ok: true, message, status: this.status() };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.reason = `续上操作失败：${msg}`;
-      return { ok: false, message: this.reason, status: this.status() };
+      return this.stopAfterFailedTransition(
+        `续上操作失败：${msg}`,
+        hadActive,
+        mutatedItem,
+        mutatedLook,
+        prevSlot,
+      );
     }
   }
 
-  private resolveItemDisplayName(item: InventoryItemLike | null | undefined, slot: number): string | undefined {
+  private resolveItemDisplayName(
+    item: InventoryItemLike | null | undefined,
+    slot: number,
+  ): string | undefined {
     if (!item) return undefined;
     if (this.describeItem) {
       try {
@@ -575,8 +889,34 @@ export class ClickController {
     return item.displayName || undefined;
   }
 
-  private snapshotRepeatedClicks(): PresetRepeatedClicks {
-    const clicks: PresetRepeatedClicks = {};
+  private restoreActions({ attack, use }: SavedRepeatedClicks): void {
+    if (attack) {
+      this.actions.attack = {
+        mode: 'interval',
+        interval: attack.interval,
+        remaining: attack.interval,
+        offhand: false,
+        armorStand: attack.target === 'armorstand' || undefined,
+        monster: attack.target === 'monster' || undefined,
+        located: attack.target === 'monster' || undefined,
+        fromPreset: attack.fromPreset,
+        usesWeapon: attack.usesWeapon,
+      };
+    }
+    if (use) {
+      this.actions.use = {
+        mode: 'interval',
+        interval: use.interval,
+        remaining: use.interval,
+        offhand: use.offhand,
+        fromPreset: use.fromPreset,
+        usesWeapon: use.usesWeapon,
+      };
+    }
+  }
+
+  private snapshotRepeatedClicks(saveOrigin = false): SavedRepeatedClicks {
+    const clicks: SavedRepeatedClicks = {};
     if (this.actions.attack?.mode === 'interval') {
       clicks.attack = {
         mode: 'interval',
@@ -594,6 +934,14 @@ export class ClickController {
         interval: this.actions.use.interval,
         offhand: this.actions.use.offhand,
       };
+    }
+    if (saveOrigin) {
+      for (const button of ['attack', 'use'] as const) {
+        const saved = clicks[button];
+        if (!saved) continue;
+        saved.fromPreset = Boolean(this.actions[button]?.fromPreset);
+        saved.usesWeapon = Boolean(this.actions[button]?.usesWeapon);
+      }
     }
     return clicks;
   }
@@ -650,11 +998,18 @@ export class ClickController {
     if (this.disposed || this.signal.aborted) {
       return { ok: false, message: '插件会话已结束', status: this.status() };
     }
-    if (!this.bot.entity?.position || (typeof this.bot.health === 'number' && this.bot.health <= 0)) {
+    if (
+      !this.bot.entity?.position ||
+      (typeof this.bot.health === 'number' && this.bot.health <= 0)
+    ) {
       return { ok: false, message: 'Bot 未就绪或处于死亡状态', status: this.status() };
     }
     if (this.bot.currentWindow) {
-      return { ok: false, message: 'Bot 正在操作容器，请先关闭窗口再校准武器', status: this.status() };
+      return {
+        ok: false,
+        message: 'Bot 正在操作容器，请先关闭窗口再校准武器',
+        status: this.status(),
+      };
     }
     const slot = Number.isInteger(this.bot.quickBarSlot) ? this.bot.quickBarSlot : 0;
     const held = this.bot.heldItem as InventoryItemLike | null | undefined;
@@ -674,11 +1029,25 @@ export class ClickController {
     };
   }
 
-  async applyPreset(preset: ClickPresetData, name?: string): Promise<ClickActionResult> {
+  async applyPreset(
+    preset: ClickPresetData,
+    name?: string,
+    taskSignal?: AbortSignal,
+  ): Promise<ClickActionResult> {
+    if (taskSignal?.aborted) {
+      return { ok: false, message: '启动预设已取消', status: this.status() };
+    }
     const blocked = this.checkReadyForClick();
     if (blocked) return { ok: false, message: blocked, status: this.status() };
     if (!preset.clicks.attack && !preset.clicks.use) {
       return { ok: false, message: '预设不包含可运行的周期动作', status: this.status() };
+    }
+    if (preset.clicks.attack?.target === 'armorstand' && preset.clicks.use) {
+      return {
+        ok: false,
+        message: '盔甲架模式下右键模式不可用，请删除并重新保存该预设',
+        status: this.status(),
+      };
     }
     if (preset.weapon !== undefined && !isPresetWeapon(preset.weapon)) {
       return { ok: false, message: '预设武器指纹无效，请重新校准武器', status: this.status() };
@@ -687,8 +1056,8 @@ export class ClickController {
       const p = this.bot.entity?.position;
       return Boolean(
         p &&
-          this.bot.game?.dimension === preset.dimension &&
-          Math.hypot(p.x - preset.x, p.y - preset.y, p.z - preset.z) <= PRESET_RADIUS,
+        this.bot.game?.dimension === preset.dimension &&
+        Math.hypot(p.x - preset.x, p.y - preset.y, p.z - preset.z) <= PRESET_RADIUS,
       );
     };
     if (!atSpot()) {
@@ -699,9 +1068,16 @@ export class ClickController {
       };
     }
 
+    const startControlEpoch = this.controlEpoch;
+    const hadActive = this.isActive();
+    const prevSlot = this.readValidQuickBarSlot();
+    let mutatedItem = false;
+    let mutatedLook = false;
+
     const canStillApply = (): boolean =>
-      !this.disposed &&
-      !this.signal.aborted &&
+      !this.sessionEnded &&
+      !taskSignal?.aborted &&
+      this.controlEpoch === startControlEpoch &&
       (typeof this.bot.health !== 'number' || this.bot.health > 0) &&
       this.bot.game?.gameMode !== 'spectator' &&
       !this.bot.currentWindow &&
@@ -722,49 +1098,68 @@ export class ClickController {
               status: this.status(),
             };
           }
+          mutatedItem = true;
           this.releaseUse();
           await this.bot.equip(matched as never, 'hand');
           if (!canStillApply()) {
-            return {
-              ok: false,
-              message: '启动预设已取消：装备武器期间 Bot 状态或位置发生变化',
-              status: this.status(),
-            };
+            return this.stopAfterFailedTransition(
+              '启动预设已取消：装备武器期间 Bot 状态、位置或控制连接发生变化',
+              hadActive,
+              mutatedItem,
+              mutatedLook,
+              prevSlot,
+            );
           }
-          if (!matchesPresetWeapon(this.bot.heldItem as InventoryItemLike | null | undefined, weapon)) {
-            return {
-              ok: false,
-              message: `启动预设已取消：主手武器与「${weaponDisplayLabel(weapon)}」不匹配`,
-              status: this.status(),
-            };
+          if (
+            !matchesPresetWeapon(this.bot.heldItem as InventoryItemLike | null | undefined, weapon)
+          ) {
+            return this.stopAfterFailedTransition(
+              `启动预设已取消：主手武器与「${weaponDisplayLabel(weapon)}」不匹配`,
+              hadActive,
+              mutatedItem,
+              mutatedLook,
+              prevSlot,
+            );
           }
         }
-      } else {
-        this.releaseUse();
-        this.bot.setQuickBarSlot(preset.slot);
       }
 
+      mutatedLook = true;
       await this.bot.look(preset.yaw, preset.pitch, true);
       if (!canStillApply()) {
-        return {
-          ok: false,
-          message: '启动预设已取消：恢复朝向期间 Bot 状态或位置发生变化',
-          status: this.status(),
-        };
+        return this.stopAfterFailedTransition(
+          '启动预设已取消：恢复朝向期间 Bot 状态、位置或控制连接发生变化',
+          hadActive,
+          mutatedItem,
+          mutatedLook,
+          prevSlot,
+        );
       }
       if (
         weapon &&
         !matchesPresetWeapon(this.bot.heldItem as InventoryItemLike | null | undefined, weapon)
       ) {
-        return {
-          ok: false,
-          message: `启动预设已取消：主手武器与「${weaponDisplayLabel(weapon)}」不匹配`,
-          status: this.status(),
-        };
+        return this.stopAfterFailedTransition(
+          `启动预设已取消：主手武器与「${weaponDisplayLabel(weapon)}」不匹配`,
+          hadActive,
+          mutatedItem,
+          mutatedLook,
+          prevSlot,
+        );
       }
 
+      // 全部校验通过后再先切槽位（若抛错走统一清理防止旧快照复活），再清旧动作并提交新预设。
+      if (!weapon) {
+        mutatedItem = true;
+        this.releaseUse();
+        this.bot.setQuickBarSlot(preset.slot);
+      }
       this.pendingReconnect = null;
       this.clearRunningActions(true);
+      this.stoppedPlan = null;
+      this.stoppedPlanEpoch = 0;
+      this.sessionEpoch += 1;
+      const boundWeapon = Boolean(weapon);
       if (preset.clicks.attack) {
         const atk = preset.clicks.attack;
         this.actions.attack = {
@@ -775,6 +1170,8 @@ export class ClickController {
           armorStand: atk.target === 'armorstand' || undefined,
           monster: atk.target === 'monster' ? true : undefined,
           located: atk.target === 'monster' || undefined,
+          fromPreset: true,
+          usesWeapon: boundWeapon || undefined,
         };
       }
       if (preset.clicks.use) {
@@ -784,9 +1181,19 @@ export class ClickController {
           interval: use.interval,
           remaining: use.interval,
           offhand: use.offhand,
+          fromPreset: true,
+          usesWeapon: boundWeapon || undefined,
         };
       }
-      this.activeWeapon = preset.clicks.attack ? weapon : undefined;
+      this.activeWeapon = weapon;
+      this.activeSlot = this.readValidQuickBarSlot() ?? preset.slot;
+      this.anchorSpot = {
+        dimension: preset.dimension,
+        x: preset.x,
+        y: preset.y,
+        z: preset.z,
+      };
+      this.anchorLook = { yaw: preset.yaw, pitch: preset.pitch };
       this.reason = '';
       this.pausedByBusy = false;
       this.syncRunningSnapshot(true);
@@ -801,16 +1208,20 @@ export class ClickController {
       return { ok: true, message, status: this.status() };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      return { ok: false, message: `启动预设失败：${msg}`, status: this.status() };
+      return this.stopAfterFailedTransition(
+        `启动预设失败：${msg}`,
+        hadActive,
+        mutatedItem,
+        mutatedLook,
+        prevSlot,
+      );
     }
   }
 
   status(): ClickStatusSnapshot {
     const attack = this.toSummary(this.actions.attack);
     const use = this.toSummary(this.actions.use);
-    const attackPausedByUse = Boolean(
-      this.actions.use && (this.actions.attack?.armorStand || this.actions.attack?.monster),
-    );
+    const attackPausedByUse = Boolean(this.actions.use && this.actions.attack?.monster);
     const paused = this.pausedByWindow || this.pausedByBusy;
 
     const pauseHints: string[] = [];
@@ -821,9 +1232,11 @@ export class ClickController {
       `左键：${formatActionLabel(attack)}${attackPausedByUse && !paused ? '（独立右键开启期间暂停）' : ''}`,
       `右键：${formatActionLabel(use)}`,
     ];
+    const recovering = Boolean(this.pendingReconnect && !attack && !use);
     if (pauseHints.length) parts.push(pauseHints.join('、'));
+    if (recovering) parts.push('掉线重连自动恢复中…');
     if (this.reason) parts.push(this.reason);
-    if (this.stoppedPlan && !attack && !use) parts.push('有已保留动作，可续上操作');
+    if (this.stoppedPlan && !attack && !use && !recovering) parts.push('有已保留动作，可续上操作');
 
     const compactParts = [
       attack
@@ -833,12 +1246,16 @@ export class ClickController {
     ].filter(Boolean);
     const compactSummary = compactParts.length
       ? `${compactParts.join(' | ')}${paused ? '（暂停）' : ''}`
-      : this.stoppedPlan
-        ? '已暂停（可续上）'
-        : '未运行';
+      : recovering
+        ? '自动恢复中…'
+        : this.stoppedPlan
+          ? '已暂停（可续上）'
+          : '未运行';
 
     return {
       active: Boolean(attack || use),
+      recovering,
+      liteMode: this.isRuntimeLiteMode(),
       attack,
       use,
       paused,
@@ -864,61 +1281,70 @@ export class ClickController {
    * - 若控制后端离线（runAction 持续报控制连接未就绪），绝不自动续点。
    */
   async scheduleReconnectRecovery(): Promise<void> {
-    if (!this.reconnectStore || this.disposed || this.signal.aborted || this.isActive()) return;
+    if (!this.reconnectStore || this.sessionEnded || this.isActive() || this.pendingReconnect)
+      return;
     const plan = this.reconnectStore.load(this.reconnectKey);
     if (!plan) return;
-    this.pendingReconnect = plan;
-
-    if (this.reconnectDelayMs > 0) {
-      const ok = await sleepAbortable(this.reconnectDelayMs, this.signal);
-      if (!ok || this.disposed || this.signal.aborted || this.pendingReconnect !== plan || this.isActive()) {
-        return;
-      }
+    // 校验宿主 launchId 与 pluginEpoch：主动停机重启、租约失联轮换或停用/撤权后立即作废旧记录。
+    if (
+      (this.launchId !== undefined && plan.launchId !== this.launchId) ||
+      (this.pluginEpoch !== undefined && plan.pluginEpoch !== this.pluginEpoch)
+    ) {
+      this.reconnectStore.clear(this.reconnectKey);
+      this.trace?.('[clicks] 检测到 Bot 重启或插件已停用/重新授权，已作废旧的掉线恢复记录');
+      return;
     }
 
+    // 旧档仅有整组标记。新档中显式的 false 必须保留。
+    for (const action of Object.values(plan.clicks)) {
+      if (!action) continue;
+      action.fromPreset ??= Boolean(plan.presetGuarded);
+      action.usesWeapon ??= Boolean(plan.weapon);
+    }
+    this.sessionEpoch += 1;
+    this.pendingReconnect = plan;
+    if (this.reconnectDelayMs > 0 && !(await sleepAbortable(this.reconnectDelayMs, this.signal)))
+      return;
+
     for (let attempt = 0; attempt <= this.reconnectMaxRetries; attempt++) {
-      if (this.disposed || this.signal.aborted || this.pendingReconnect !== plan || this.isActive()) {
-        return;
-      }
+      if (!this.ownsRecovery(plan)) return;
       try {
         await this.runAction(async (actionSignal) => {
           actionSignal.throwIfAborted();
-          if (this.disposed || this.signal.aborted || this.pendingReconnect !== plan || this.isActive()) {
-            return;
-          }
-          this.pendingReconnect = null;
-          this.reconnectStore?.clear(this.reconnectKey);
+          if (!this.ownsRecovery(plan)) return;
           await this.applyReconnectPlan(plan, actionSignal);
         });
         return;
       } catch (err) {
+        if (!this.ownsRecovery(plan)) return;
         const retryable = isControlDisconnectedError(err) || isBusyError(err);
         if (retryable && attempt < this.reconnectMaxRetries) {
-          const ok = await sleepAbortable(this.reconnectRetryMs, this.signal);
-          if (!ok) return;
+          if (!(await sleepAbortable(this.reconnectRetryMs, this.signal))) return;
           continue;
         }
-        if (this.pendingReconnect !== plan || this.disposed || this.signal.aborted || this.isActive()) {
-          return;
-        }
-        this.pendingReconnect = null;
-        this.reconnectStore?.clear(this.reconnectKey);
         if (isBusyError(err)) {
-          this.stoppedPlan = toStoppedPlan(plan);
+          this.rememberStopped();
           this.reason = '掉线重连后未自动恢复：Bot 正在执行其他任务（可稍后点击续上操作）';
           this.trace?.(`[clicks] ${this.reason}`);
         } else {
-          // Control backend disconnected or unexpected failure -> never auto-resume silently.
           this.trace?.(
             `[clicks] 掉线重连放弃自动恢复：${err instanceof Error ? err.message : String(err)}`,
           );
         }
+        this.clearReconnectPlan();
         return;
       }
     }
   }
 
-  private async ensureMatchedWeapon(weapon: NonNullable<ReconnectRecoveryPlan['weapon']>): Promise<string | null> {
+  // 单侧停止保留计划对象。取消、暂停、停用和新启动都会取消其所有权。
+  private ownsRecovery(plan: ReconnectRecoveryPlan): boolean {
+    return !this.sessionEnded && this.pendingReconnect === plan && !this.isActive();
+  }
+
+  private async ensureMatchedWeapon(
+    weapon: NonNullable<ReconnectRecoveryPlan['weapon']>,
+  ): Promise<string | null> {
     const held = this.bot.heldItem as InventoryItemLike | null | undefined;
     if (matchesPresetWeapon(held, weapon)) return null;
     const items = (this.bot.inventory?.items?.() ?? []) as InventoryItemLike[];
@@ -938,8 +1364,11 @@ export class ClickController {
     plan: ReconnectRecoveryPlan,
     actionSignal: AbortSignal,
   ): Promise<void> {
+    const stillOwnsRecovery = () => this.ownsRecovery(plan) && !actionSignal.aborted;
     const fallbackToStopped = (detail: string) => {
-      this.stoppedPlan = toStoppedPlan(plan);
+      if (!stillOwnsRecovery()) return;
+      this.rememberStopped();
+      this.clearReconnectPlan();
       this.reason = `掉线重连后未自动恢复：${detail}`;
       this.trace?.(`[clicks] ${this.reason}`);
     };
@@ -949,14 +1378,11 @@ export class ClickController {
       fallbackToStopped(blocked);
       return;
     }
-    const atSpot = (): boolean => {
-      const p = this.bot.entity?.position;
-      return Boolean(
-        p &&
-          this.bot.game?.dimension === plan.dimension &&
-          Math.hypot(p.x - plan.x, p.y - plan.y, p.z - plan.z) <= PRESET_RADIUS,
-      );
-    };
+    if (plan.clicks.attack?.target === 'armorstand' && plan.clicks.use) {
+      fallbackToStopped('盔甲架模式下右键模式不可用');
+      return;
+    }
+    const atSpot = (): boolean => this.atSpot(plan);
     if (!atSpot()) {
       fallbackToStopped(
         `位置已偏离原挂机点 ${plan.dimension} (${plan.x.toFixed(1)}, ${plan.y.toFixed(1)}, ${plan.z.toFixed(1)}) 的 ${PRESET_RADIUS} 格范围（回到原位可点击续上操作）`,
@@ -965,10 +1391,7 @@ export class ClickController {
     }
 
     const canStillApply = (): boolean =>
-      !this.disposed &&
-      !this.signal.aborted &&
-      !actionSignal.aborted &&
-      !this.isActive() &&
+      stillOwnsRecovery() &&
       (typeof this.bot.health !== 'number' || this.bot.health > 0) &&
       this.bot.game?.gameMode !== 'spectator' &&
       !this.bot.currentWindow &&
@@ -976,14 +1399,18 @@ export class ClickController {
       atSpot();
 
     try {
-      const weapon = plan.clicks.attack ? plan.weapon : undefined;
+      // 最新 API 下发的 reach 优先，存档 reach 仅在尚未收到 API 同步时作为兜底。
+      if (!this.reachSyncedFromApi && plan.reach !== undefined) {
+        this.setReach(plan.reach);
+      }
+      const weapon = plan.weapon;
       if (weapon) {
         if (!isPresetWeapon(weapon)) {
           fallbackToStopped('记录的武器指纹无效');
           return;
         }
         const equipErr = await this.ensureMatchedWeapon(weapon);
-        if (equipErr) {
+        if (equipErr && plan.weapon) {
           fallbackToStopped(equipErr);
           return;
         }
@@ -999,40 +1426,36 @@ export class ClickController {
         return;
       }
       if (
-        weapon &&
-        !matchesPresetWeapon(this.bot.heldItem as InventoryItemLike | null | undefined, weapon)
+        plan.weapon &&
+        !matchesPresetWeapon(this.bot.heldItem as InventoryItemLike | null | undefined, plan.weapon)
       ) {
-        fallbackToStopped(`主手武器与「${weaponDisplayLabel(weapon)}」不匹配`);
+        fallbackToStopped(`主手武器与「${weaponDisplayLabel(plan.weapon)}」不匹配`);
         return;
       }
 
-      if (plan.clicks.attack) {
-        const atk = plan.clicks.attack;
-        this.actions.attack = {
-          mode: 'interval',
-          interval: atk.interval,
-          remaining: atk.interval,
-          offhand: false,
-          armorStand: atk.target === 'armorstand' || undefined,
-          monster: atk.target === 'monster' ? true : undefined,
-          located: atk.target === 'monster' || undefined,
-        };
+      if (!plan.weapon && plan.slot !== undefined) {
+        this.releaseUse();
+        this.bot.setQuickBarSlot(plan.slot);
       }
-      if (plan.clicks.use) {
-        const use = plan.clicks.use;
-        this.actions.use = {
-          mode: 'interval',
-          interval: use.interval,
-          remaining: use.interval,
-          offhand: use.offhand,
-        };
-      }
-      this.activeWeapon = weapon;
+
+      const guarded = Boolean(plan.presetGuarded);
+      this.restoreActions(plan.clicks);
+      this.activeWeapon = plan.weapon;
+      this.activeSlot = this.readValidQuickBarSlot() ?? plan.slot;
+      this.anchorSpot = {
+        dimension: plan.dimension,
+        x: plan.x,
+        y: plan.y,
+        z: plan.z,
+      };
+      this.anchorLook = guarded ? { yaw: plan.yaw, pitch: plan.pitch } : null;
       this.pausedByBusy = false;
-      this.reason = weapon
-        ? `掉线重连后已校验武器「${weaponDisplayLabel(weapon)}」并自动恢复周期操作`
+      this.reason = plan.weapon
+        ? `掉线重连后已校验武器「${weaponDisplayLabel(plan.weapon)}」并自动恢复周期操作`
         : '掉线重连后已自动恢复周期操作';
+      // 先覆写新快照再置空 pendingReconnect，绝不误删刚刚落盘的新快照。
       this.syncRunningSnapshot(true);
+      this.pendingReconnect = null;
       this.ensureAttached();
       this.trace?.(`[clicks] ${this.reason}`);
     } catch (err) {
@@ -1041,25 +1464,31 @@ export class ClickController {
   }
 
   private buildCurrentReconnectPlan(): ReconnectRecoveryPlan | null {
-    const clicks = this.snapshotRepeatedClicks();
+    const clicks = this.snapshotRepeatedClicks(true);
     if (!clicks.attack && !clicks.use) return null;
-    const pos = this.bot.entity?.position;
-    const yaw = this.bot.entity?.yaw;
-    const pitch = this.bot.entity?.pitch;
-    const dimension = this.bot.game?.dimension;
-    if (!pos || !dimension || ![pos.x, pos.y, pos.z, yaw, pitch].every(Number.isFinite)) {
+    const guarded = this.isPresetGuarded;
+    const spot = this.anchorSpot ?? this.readCurrentSpot();
+    const yaw = guarded && this.anchorLook ? this.anchorLook.yaw : this.bot.entity?.yaw;
+    const pitch = guarded && this.anchorLook ? this.anchorLook.pitch : this.bot.entity?.pitch;
+    if (!spot || ![yaw, pitch].every(Number.isFinite)) {
       return null;
     }
-    const weapon = clicks.attack ? this.activeWeapon : undefined;
+    const weapon = this.hasWeaponBoundAction ? this.activeWeapon : undefined;
+    const slot = this.activeSlot ?? this.readValidQuickBarSlot();
     return {
       clicks,
-      dimension,
-      x: pos.x,
-      y: pos.y,
-      z: pos.z,
+      dimension: spot.dimension,
+      x: spot.x,
+      y: spot.y,
+      z: spot.z,
       yaw,
       pitch,
+      ...(slot !== undefined ? { slot } : {}),
+      reach: this.reach,
       ...(weapon ? { weapon: { ...weapon } } : {}),
+      ...(guarded ? { presetGuarded: true } : {}),
+      ...(this.launchId !== undefined ? { launchId: this.launchId } : {}),
+      ...(this.pluginEpoch !== undefined ? { pluginEpoch: this.pluginEpoch } : {}),
       savedAt: new Date().toISOString(),
     };
   }
@@ -1091,13 +1520,17 @@ export class ClickController {
     this.disposed = true;
     this.signal.removeEventListener('abort', this.onAbort);
     this.bot.off('end', this.onConnectionEnded);
-    if (!this.preserveReconnectOnDispose) {
+    if (!this.preserveReconnectOnDispose && (this.runningSnapshot || this.pendingReconnect)) {
       this.clearReconnectPlan();
     } else {
       this.pendingReconnect = null;
     }
-    this.clearRunningActions(false);
+    this.clearRunningActions(!this.connectionEnded);
     this.stoppedPlan = null;
+    this.stoppedPlanEpoch = 0;
+    this.anchorSpot = null;
+    this.anchorLook = null;
+    this.activeSlot = undefined;
     this.activeWeapon = undefined;
   }
 
@@ -1114,54 +1547,62 @@ export class ClickController {
   }
 
   private rememberStopped(button?: ClickButton): boolean {
-    const attack =
-      (!button || button === 'attack') && this.actions.attack?.mode === 'interval'
-        ? {
-            mode: 'interval' as const,
-            interval: this.actions.attack.interval,
-            target: this.actions.attack.armorStand
-              ? ('armorstand' as const)
-              : this.actions.attack.monster
-                ? ('monster' as const)
-                : undefined,
-          }
-        : undefined;
-    const use =
-      (!button || button === 'use') && this.actions.use?.mode === 'interval'
-        ? {
-            mode: 'interval' as const,
-            interval: this.actions.use.interval,
-            offhand: this.actions.use.offhand,
-          }
-        : undefined;
+    const plan = this.pendingReconnect ?? this.buildCurrentReconnectPlan();
+    if (!plan) return false;
+    const attack = button === 'use' ? undefined : plan.clicks.attack;
+    const use = button === 'attack' ? undefined : plan.clicks.use;
     if (!attack && !use) return false;
 
-    const pos = this.bot.entity?.position;
-    const yaw = this.bot.entity?.yaw;
-    const pitch = this.bot.entity?.pitch;
-    const dimension = this.bot.game?.dimension;
-    if (!pos || !dimension || ![pos.x, pos.y, pos.z, yaw, pitch].every(Number.isFinite)) {
-      return false;
-    }
-
+    const prev =
+      this.stoppedPlan &&
+      this.stoppedPlanEpoch === this.sessionEpoch &&
+      this.sameSpot(plan, this.stoppedPlan)
+        ? this.stoppedPlan
+        : null;
+    const mergedAttack = attack ?? prev?.attack;
+    const mergedUse = use ?? prev?.use;
+    const guarded = Boolean(mergedAttack?.fromPreset || mergedUse?.fromPreset);
+    const anchor =
+      guarded && prev?.presetGuarded && !attack?.fromPreset && !use?.fromPreset ? prev : plan;
+    const weapon =
+      attack?.usesWeapon || use?.usesWeapon
+        ? plan.weapon
+        : mergedAttack?.usesWeapon || mergedUse?.usesWeapon
+          ? prev?.weapon
+          : undefined;
     this.stoppedPlan = {
-      ...(attack ? { attack } : {}),
-      ...(use ? { use } : {}),
-      dimension,
-      x: pos.x,
-      y: pos.y,
-      z: pos.z,
-      yaw,
-      pitch,
-      ...(attack && this.activeWeapon ? { weapon: { ...this.activeWeapon } } : {}),
+      ...(mergedAttack ? { attack: { ...mergedAttack } } : {}),
+      ...(mergedUse ? { use: { ...mergedUse } } : {}),
+      dimension: anchor.dimension,
+      x: anchor.x,
+      y: anchor.y,
+      z: anchor.z,
+      yaw: anchor.yaw,
+      pitch: anchor.pitch,
+      slot: anchor.slot ?? plan.slot ?? prev?.slot,
+      ...(weapon ? { weapon: { ...weapon } } : {}),
+      ...(guarded ? { presetGuarded: true } : {}),
     };
+    this.stoppedPlanEpoch = this.sessionEpoch;
     return true;
   }
 
-  private atPlan(plan: SavedClickPlanSummary): boolean {
+  private sameSpot(
+    a: { dimension: string; x: number; y: number; z: number },
+    b: { dimension: string; x: number; y: number; z: number },
+  ): boolean {
+    if (a.dimension !== b.dimension) return false;
+    return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z) <= PRESET_RADIUS;
+  }
+
+  private atSpot(spot: { dimension: string; x: number; y: number; z: number }): boolean {
     const p = this.bot.entity?.position;
-    if (!p || this.bot.game?.dimension !== plan.dimension) return false;
-    return Math.hypot(p.x - plan.x, p.y - plan.y, p.z - plan.z) <= 1.5;
+    if (!p || this.bot.game?.dimension !== spot.dimension) return false;
+    return Math.hypot(p.x - spot.x, p.y - spot.y, p.z - spot.z) <= PRESET_RADIUS;
+  }
+
+  private atPlan(plan: SavedClickPlanSummary): boolean {
+    return this.atSpot(plan);
   }
 
   private clearRunningActions(releasePacket = true): void {
@@ -1231,25 +1672,34 @@ export class ClickController {
 
   private readonly onConnectionEnded = (reason?: unknown): void => {
     if (this.disposed) return;
+    this.connectionEnded = true;
     if (isIntentionalDisconnectReason(reason)) {
       this.preserveReconnectOnDispose = false;
       this.clearReconnectPlan();
       this.clearRunningActions(false);
       this.activeWeapon = undefined;
+      this.activeSlot = undefined;
+      this.anchorSpot = null;
+      this.anchorLook = null;
       this.reason = '游戏连接已主动断开，动作已停止';
       return;
     }
     const plan = this.buildCurrentReconnectPlan() ?? this.runningSnapshot ?? this.pendingReconnect;
+    // 尚未接管恢复档时断线，留给下一次连接读取。
     if (plan && this.reconnectStore) {
+      // 仅在收到过有效 API reach 时用当前 reach 同步待恢复计划；否则保留存档原 reach，绝不以初始化默认值覆盖。
+      if (plan === this.pendingReconnect && this.reachSyncedFromApi) {
+        plan.reach = this.reach;
+      }
       this.preserveReconnectOnDispose = true;
       this.reconnectStore.save(this.reconnectKey, plan);
       this.trace?.('[clicks] 游戏连接意外断开，已保留周期左右键状态以便重连后自动恢复');
-    } else {
-      this.preserveReconnectOnDispose = false;
-      this.clearReconnectPlan();
     }
     this.clearRunningActions(false);
     this.activeWeapon = undefined;
+    this.activeSlot = undefined;
+    this.anchorSpot = null;
+    this.anchorLook = null;
     this.reason = plan
       ? '游戏连接意外断开，重连后将校验位置并自动恢复周期操作'
       : '游戏连接已断开，动作已停止；重连后等待新指令';
@@ -1259,6 +1709,9 @@ export class ClickController {
     const saved = this.rememberStopped();
     this.clearRunningActions(false);
     this.activeWeapon = undefined;
+    this.activeSlot = undefined;
+    this.anchorSpot = null;
+    this.anchorLook = null;
     this.clearReconnectPlan();
     this.reason = saved
       ? '角色死亡或切换维度，已停止操作（回到原位 1.5 格内可续上）'
@@ -1272,13 +1725,20 @@ export class ClickController {
    * - 若因仓库扫描等长任务占用导致「Bot 动作正忙」，说明控制端仍在线，仅记录让路状态不停止动作。
    */
   private async probeControlLease(): Promise<void> {
-    if (this.disposed || this.signal.aborted || !this.isActive() || this.tickInFlight || this.aiming) {
+    if (
+      this.disposed ||
+      this.signal.aborted ||
+      !this.isActive() ||
+      this.tickInFlight ||
+      this.aiming
+    ) {
       return;
     }
     try {
       await this.runAction(async () => undefined);
       this.pausedByBusy = false;
     } catch (err) {
+      if (this.sessionEnded) return;
       if (isControlDisconnectedError(err)) {
         this.handleControlDisconnected();
       } else if (isBusyError(err)) {
@@ -1287,13 +1747,78 @@ export class ClickController {
     }
   }
 
-  private handleControlDisconnected(): void {
+  handleControlDisconnected(): void {
+    this.controlEpoch += 1;
     this.preserveReconnectOnDispose = false;
-    this.clearRunningActions(true);
+    this.clearRunningActions(!this.connectionEnded);
     this.activeWeapon = undefined;
+    this.activeSlot = undefined;
+    this.anchorSpot = null;
+    this.anchorLook = null;
     this.clearReconnectPlan();
     this.reason = '控制后端失联，已停止动作；恢复连接后等待新指令';
     this.trace?.(`[clicks] ${this.reason}`);
+  }
+
+  handlePlatformStop(): void {
+    this.controlEpoch += 1;
+    this.preserveReconnectOnDispose = false;
+    this.clearRunningActions(!this.connectionEnded);
+    this.activeWeapon = undefined;
+    this.activeSlot = undefined;
+    this.anchorSpot = null;
+    this.anchorLook = null;
+    this.clearReconnectPlan();
+    this.reason = 'Bot 主动停止，动作已停止';
+  }
+
+  /** 供宿主生命周期在意外断线或托管更新/回滚切换前落盘并保留待恢复计划。 */
+  preserveReconnectForRestart(): void {
+    const plan = this.pendingReconnect ?? this.runningSnapshot ?? this.buildCurrentReconnectPlan();
+    if (plan) {
+      this.runningSnapshot = plan;
+      this.reconnectStore?.save(this.reconnectKey, plan);
+    }
+    this.preserveReconnectOnDispose = true;
+  }
+
+  /** 仅作废旧恢复计划（不销毁当前控制器），用于插件被停用或在线重新启用时防止旧档误续点。 */
+  invalidateReconnectPlan(): void {
+    this.preserveReconnectOnDispose = false;
+    this.clearReconnectPlan();
+  }
+
+  private pauseOnPresetDrift(): boolean {
+    if (!this.isPresetGuarded || !this.anchorSpot || this.atSpot(this.anchorSpot)) {
+      return false;
+    }
+    const spot = this.anchorSpot;
+    this.rememberStopped();
+    this.clearRunningActions(!this.connectionEnded);
+    this.activeWeapon = undefined;
+    this.activeSlot = undefined;
+    this.anchorSpot = null;
+    this.anchorLook = null;
+    this.clearReconnectPlan();
+    this.reason = `已偏离预设挂机点 ${spot.dimension} (${spot.x.toFixed(1)}, ${spot.y.toFixed(1)}, ${spot.z.toFixed(1)}) 超过 ${PRESET_RADIUS} 格，已自动暂停（回到原位可手动续上）`;
+    this.trace?.(`[clicks] ${this.reason}`);
+    return true;
+  }
+
+  private pauseOnItemChange(): boolean {
+    if (!this.hasWeaponBoundAction) return false;
+    if (
+      this.activeWeapon &&
+      matchesPresetWeapon(
+        this.bot.heldItem as InventoryItemLike | null | undefined,
+        this.activeWeapon,
+      )
+    )
+      return false;
+    this.pauseAll();
+    this.reason = '主手物品与预设不匹配，已自动暂停，请检查物品后续上';
+    this.trace?.(`[clicks] ${this.reason}`);
+    return true;
   }
 
   private releaseUse(): void {
@@ -1308,7 +1833,7 @@ export class ClickController {
   }
 
   private async runTick(): Promise<void> {
-    if (this.disposed || this.signal.aborted || this.tickInFlight || this.aiming) return;
+    if (this.sessionEnded || this.tickInFlight || this.aiming) return;
     if (!this.isActive() && !this.ownUse) {
       this.detach();
       return;
@@ -1320,7 +1845,16 @@ export class ClickController {
     }
     if (this.bot.game?.gameMode === 'spectator') {
       this.clearRunningActions(true);
+      this.activeWeapon = undefined;
+      this.activeSlot = undefined;
+      this.anchorSpot = null;
+      this.anchorLook = null;
+      this.clearReconnectPlan();
       this.reason = '旁观模式，已停止操作';
+      return;
+    }
+
+    if (this.pauseOnPresetDrift()) {
       return;
     }
 
@@ -1363,7 +1897,7 @@ export class ClickController {
     try {
       await this.runAction(async (actionSignal) => {
         actionSignal.throwIfAborted();
-        if (this.disposed || this.signal.aborted) return;
+        if (this.sessionEnded) return;
 
         this.pausedByBusy = false;
         // 单次与周期右键都在下一 tick 松手。
@@ -1377,6 +1911,10 @@ export class ClickController {
           return;
         }
 
+        if (this.pauseOnPresetDrift() || this.pauseOnItemChange()) {
+          return;
+        }
+
         let used = false;
         if (rightDue && right && this.actions.use === right) {
           used = this.performUse(targetAtCrosshair(this.bot, this.reach), right.offhand);
@@ -1385,7 +1923,19 @@ export class ClickController {
 
         if (leftDue && left && this.actions.attack === left) {
           if (used || this.bot.currentWindow) {
-            if (left.mode === 'once') left.remaining = 0;
+            if (left.mode === 'once') {
+              left.remaining = 0;
+            } else if (
+              !left.armorStand &&
+              !left.monster &&
+              used &&
+              !this.bot.currentWindow &&
+              right &&
+              right.interval > 1
+            ) {
+              // 同 tick 右键优先跳过普通周期左键时顺延 1 tick，避免双侧同周期/倍数周期同时启动导致左键永久饿死。
+              left.remaining = 1;
+            }
           } else if (left.monster) {
             if (!this.actions.use) {
               if (!left.located) {
@@ -1422,19 +1972,23 @@ export class ClickController {
         }
       });
     } catch (err) {
-      if (isControlDisconnectedError(err)) {
+      if (this.sessionEnded) return;
+      if (isControlDisconnectedError(err) || (err instanceof Error && err.name === 'AbortError')) {
         this.handleControlDisconnected();
       } else if (isBusyError(err)) {
-        // 仓库扫描 / 寻路 / 背包操作占用动作锁期间礼貌让路，不打断也不抢操作。
+        // 仓库扫描 / 寻路 / 背包操作占用动作锁期间礼貌让路，不打断也不抢操作；但若本插件刚对空按下右键则需立即松手。
         this.pausedByBusy = true;
-      } else if (err instanceof Error && err.name === 'AbortError') {
-        if (this.signal.aborted) {
-          this.clearRunningActions(false);
-        } else {
-          this.handleControlDisconnected();
+        if (this.ownUse) {
+          this.releaseUse();
+          if (!this.isActive()) this.detach();
         }
       } else {
         this.clearRunningActions(true);
+        this.activeWeapon = undefined;
+        this.activeSlot = undefined;
+        this.anchorSpot = null;
+        this.anchorLook = null;
+        this.clearReconnectPlan();
         this.reason = `交互异常，已停止：${err instanceof Error ? err.message : String(err)}`;
         this.trace?.(`[clicks] ${this.reason}`);
       }
@@ -1444,11 +1998,9 @@ export class ClickController {
   }
 
   private canAutoInteract(action: InternalAction, actionSignal: AbortSignal): boolean {
+    if (this.sessionEnded || this.actions.attack !== action || actionSignal.aborted) return false;
+    if (this.pauseOnPresetDrift() || this.pauseOnItemChange()) return false;
     return (
-      !this.disposed &&
-      !this.signal.aborted &&
-      !actionSignal.aborted &&
-      this.actions.attack === action &&
       (typeof this.bot.health !== 'number' || this.bot.health > 0) &&
       this.bot.game?.gameMode !== 'spectator' &&
       !this.bot.currentWindow &&
@@ -1485,7 +2037,7 @@ export class ClickController {
         await this.useNearestNoteBlock(action, actionSignal);
       }
     } catch (err) {
-      if (this.actions.attack === action && !actionSignal.aborted) {
+      if (!this.sessionEnded && this.actions.attack === action && !actionSignal.aborted) {
         this.stop('attack', false);
         this.reason = `盔甲架自动瞄准失败，已停止：${err instanceof Error ? err.message : String(err)}`;
       }
@@ -1512,6 +2064,7 @@ export class ClickController {
       await this.bot.lookAt(entity.position.offset(0, entity.height / 2, 0) as never, true);
       if (this.actions.attack !== action) return;
       if (!this.canAutoInteract(action, actionSignal)) {
+        if (this.actions.attack !== action) return;
         this.stop('attack', false);
         this.reason = '怪物定位被打断，请重新开启';
         return;
@@ -1520,7 +2073,7 @@ export class ClickController {
       action.located = true;
       action.remaining = action.interval;
     } catch (err) {
-      if (this.actions.attack === action && !actionSignal.aborted) {
+      if (!this.sessionEnded && this.actions.attack === action && !actionSignal.aborted) {
         this.stop('attack', false);
         this.reason = `怪物定位失败：${err instanceof Error ? err.message : String(err)}`;
       }
@@ -1565,7 +2118,9 @@ export class ClickController {
       await this.bot.lookAt(candidate.aim as never, true);
       if (!this.canAutoInteract(action, actionSignal)) return;
       // 转头期间如果新刷出盔甲架，交给下一 tick 优先攻击，不右键音符盒。
-      if (Object.values(this.bot.entities ?? {}).some((e) => this.armorStandInReach(e as ClickEntity))) {
+      if (
+        Object.values(this.bot.entities ?? {}).some((e) => this.armorStandInReach(e as ClickEntity))
+      ) {
         return;
       }
       const hit = targetAtCrosshair(this.bot, this.reach);
@@ -1576,7 +2131,9 @@ export class ClickController {
       ) {
         if (this.performUse(hit, false)) {
           action.noteTriggered = true;
-          this.trace?.(`[clicks] 3 格内无盔甲架，已主手右键音符盒 (${candidate.position.x}, ${candidate.position.y}, ${candidate.position.z})`);
+          this.trace?.(
+            `[clicks] 3 格内无盔甲架，已主手右键音符盒 (${candidate.position.x}, ${candidate.position.y}, ${candidate.position.z})`,
+          );
         }
       }
       return;
@@ -1619,11 +2176,7 @@ export class ClickController {
   }
 
   private blockNameAt(target: Extract<ClickTarget, { kind: 'block' }>): string {
-    return (
-      target.blockName ||
-      this.bot.blockAt?.(target.position as never)?.name ||
-      'block'
-    );
+    return target.blockName || this.bot.blockAt?.(target.position as never)?.name || 'block';
   }
 
   private performUse(target: ClickTarget, offhand: boolean): boolean {

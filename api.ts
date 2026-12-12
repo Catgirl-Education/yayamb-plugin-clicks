@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync, readdirSync, rmSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { z } from 'zod';
 import type { ApiPluginModule, PluginApi } from '../api.js';
 import { manifest } from './manifest.js';
@@ -32,7 +34,10 @@ export type ClicksApiService = {
   savePreset: (botId: string, name: string) => Promise<ClickPresetMutationResult>;
   calibratePreset: (botId: string, name: string) => Promise<ClickPresetMutationResult>;
   startPreset: (botId: string, name: string) => Promise<ClickPresetMutationResult>;
-  deletePreset: (botId: string, name: string) => Promise<{ ok: boolean; message: string; name: string }>;
+  deletePreset: (
+    botId: string,
+    name: string,
+  ) => Promise<{ ok: boolean; message: string; name: string }>;
 };
 
 function fail(message: string, statusCode: number, apiCode?: string): Error {
@@ -193,15 +198,23 @@ function createClicksService(api: PluginApi): ClicksApiService {
     botId: string,
     request: ClickActionRequest,
   ): Promise<ClickActionResult> {
-    const retryable =
-      request.action === 'status' ||
+    const isStopLike =
       request.action === 'pause' ||
       request.action === 'cancel' ||
       request.action === 'attack_stop' ||
       request.action === 'use_stop';
+    const retryable = request.action === 'status' || isStopLike;
     try {
       return await dispatch(botId, request, retryable ? 2 : 0);
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (isStopLike && BUSY_RE.test(message)) {
+        throw fail(
+          'Bot 正在执行其他任务（左右键已自动让路暂停），请待当前任务完成后再暂停或取消',
+          409,
+          'CONFLICT',
+        );
+      }
       throw mapRunnerError(err);
     }
   }
@@ -270,13 +283,21 @@ function createClicksService(api: PluginApi): ClicksApiService {
   ): Promise<ClickPresetMutationResult> {
     const name = presetNameSchema.parse(rawName);
     const found = await api.db.query(
-      'SELECT name, data, created_at, updated_at FROM plugin_clicks_presets WHERE bot_id = $1 AND name = $2',
+      `SELECT name, data, created_at, updated_at,
+              created_at::text AS created_at_raw,
+              updated_at::text AS updated_at_raw
+       FROM plugin_clicks_presets
+       WHERE bot_id = $1 AND name = $2`,
       [botId, name],
     );
     if (!found.rowCount) {
       throw fail(`找不到挂机预设「${name}」`, 404, 'NOT_FOUND');
     }
-    const existing = mapPresetRow(found.rows[0] as Parameters<typeof mapPresetRow>[0]);
+    const existingRow = found.rows[0] as Parameters<typeof mapPresetRow>[0] & {
+      created_at_raw?: string;
+      updated_at_raw?: string;
+    };
+    const existing = mapPresetRow(existingRow);
     if (!existing) {
       throw fail(`挂机预设「${name}」数据已损坏，请删除后重新保存`, 409, 'CONFLICT');
     }
@@ -291,7 +312,8 @@ function createClicksService(api: PluginApi): ClicksApiService {
       return { ok: false, message: result.message, status: result.status };
     }
 
-    const nextData: ClickPresetData = clickPresetDataSchema.parse({
+    // 校验武器字段合法性后，仅原子更新 weapon 字段并带微秒级 created_at/updated_at 乐观锁，防止并发删除报错或覆盖同名新预设。
+    clickPresetDataSchema.parse({
       dimension: existing.dimension,
       x: existing.x,
       y: existing.y,
@@ -304,11 +326,30 @@ function createClicksService(api: PluginApi): ClicksApiService {
     });
     const updated = await api.db.query(
       `UPDATE plugin_clicks_presets
-       SET data = $3::jsonb, updated_at = now()
+       SET data = jsonb_set(data, '{weapon}', $3::jsonb, true),
+           updated_at = now()
        WHERE bot_id = $1 AND name = $2
+         AND created_at = $4::timestamptz
+         AND updated_at = $5::timestamptz
        RETURNING name, data, created_at, updated_at`,
-      [botId, name, JSON.stringify(nextData)],
+      [
+        botId,
+        name,
+        JSON.stringify(result.weapon),
+        existingRow.created_at_raw ?? existingRow.created_at,
+        existingRow.updated_at_raw ?? existingRow.updated_at,
+      ],
     );
+    if (!updated.rowCount) {
+      const stillThere = await api.db.query(
+        'SELECT 1 FROM plugin_clicks_presets WHERE bot_id = $1 AND name = $2',
+        [botId, name],
+      );
+      if (!stillThere.rowCount) {
+        throw fail(`挂机预设「${name}」已被删除，无法完成校准`, 404, 'NOT_FOUND');
+      }
+      throw fail(`挂机预设「${name}」在校准期间已变更，请刷新列表后重试`, 409, 'CONFLICT');
+    }
     const preset = mapPresetRow(updated.rows[0] as Parameters<typeof mapPresetRow>[0])!;
     return {
       ok: true,
@@ -345,7 +386,8 @@ function createClicksService(api: PluginApi): ClicksApiService {
     };
     let result: ClickActionResult;
     try {
-      result = await dispatch(botId, { action: 'preset_apply', name, preset: data }, 1);
+      // 写操作不静默重试，防止在退避窗口内被取消后旧请求重发又把动作重新启动。
+      result = await dispatch(botId, { action: 'preset_apply', name, preset: data }, 0);
     } catch (err) {
       throw mapRunnerError(err);
     }
@@ -384,6 +426,20 @@ function createClicksService(api: PluginApi): ClicksApiService {
 export async function registerClicksRoutes(api: PluginApi) {
   const service = createClicksService(api);
   api.provideService(service);
+  api.on?.('disable', () => {
+    lastKnownStatus.clear();
+    const reconnectDir = resolve(api.dataDir, 'reconnect');
+    if (!existsSync(reconnectDir)) return;
+    try {
+      for (const name of readdirSync(reconnectDir)) {
+        if (name.endsWith('.json')) {
+          rmSync(resolve(reconnectDir, name), { force: true });
+        }
+      }
+    } catch {
+      // Ignore cleanup errors when API and Runner run on different hosts.
+    }
+  });
 
   api.app.get<{ Params: { botId: string } }>('/api/plugins/clicks/:botId/status', async (req) => {
     const botId = botIdSchema.parse(req.params.botId);

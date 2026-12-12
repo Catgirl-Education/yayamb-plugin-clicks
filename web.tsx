@@ -24,6 +24,7 @@ import {
   MAX_CLICK_INTERVAL,
   MIN_CLICK_INTERVAL,
   PRESET_RADIUS,
+  createStatusSyncCoordinator,
   formatActionLabel,
   formatPresetClicksSummary,
   normalizePlatformConfig,
@@ -32,6 +33,7 @@ import {
   type ClickPresetMutationResult,
   type ClickPresetRecord,
   type ClickStatusApiResponse,
+  type ClickStatusSnapshot,
 } from './shared';
 import './clicks.css';
 
@@ -80,13 +82,10 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
   const [notice, setNotice] = useState('');
 
   const [leftMode, setLeftMode] = useState<LeftModeKey>('interval');
-  const [leftIntervals, setLeftIntervals] = useState<Record<LeftModeKey, string>>({
-    interval: String(DEFAULT_CLICK_INTERVAL),
-    armorstand: String(DEFAULT_ARMOR_STAND_INTERVAL),
-    monster: String(DEFAULT_MONSTER_INTERVAL),
-  });
+  // 仅保存已编辑或提交的值，未触碰的字段从当前配置读取默认值。
+  const [leftIntervals, setLeftIntervals] = useState<Partial<Record<LeftModeKey, string>>>({});
   const [useOffhand, setUseOffhand] = useState(false);
-  const [useInterval, setUseInterval] = useState(String(DEFAULT_CLICK_INTERVAL));
+  const [useInterval, setUseInterval] = useState<string>();
   const [presets, setPresets] = useState<ClickPresetRecord[]>([]);
   const [presetName, setPresetName] = useState('');
   const [presetsLoading, setPresetsLoading] = useState(true);
@@ -94,11 +93,16 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
     kind: 'error' | 'success';
     text: string;
   } | null>(null);
-  const initializedDefaultsRef = useRef(false);
+  const syncRef = useRef<ReturnType<typeof createStatusSyncCoordinator> | null>(null);
+  if (!syncRef.current) syncRef.current = createStatusSyncCoordinator();
 
   const botOnline = bot.state.status === 'online' && Boolean(system?.runnerConnected);
-  const liteMode = Boolean(bot.modules.performance?.liteMode);
-  const canOperate = botOnline && !liteMode && !submitting;
+  const configuredLiteMode = Boolean(bot.modules.performance?.liteMode);
+  const status = data?.status ?? null;
+  const runtimeLiteMode = status ? Boolean(status.liteMode) : configuredLiteMode;
+  const pendingLiteRestart = configuredLiteMode && Boolean(status && !status.liteMode);
+  const canOperate = botOnline && !runtimeLiteMode && !submitting;
+  const canStopOperate = botOnline && !submitting;
 
   const refreshPresets = useCallback(
     async (silent = false, signal?: AbortSignal) => {
@@ -128,35 +132,45 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
   );
 
   const refreshStatus = useCallback(
-    async (silent = false, signal?: AbortSignal) => {
+    async (silent = false, parentSignal?: AbortSignal) => {
+      const sync = syncRef.current!;
+      const token = sync.beginRead(silent, parentSignal);
+      if (!token) return;
+      const onParentAbort = () => token.controller.abort();
+      parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+
       if (!silent) setLoading(true);
       try {
-        const res = await clicksFetch<ClickStatusApiResponse>(`/${bot.id}/status`, 'GET', undefined, signal);
-        if (signal?.aborted) return;
+        const res = await clicksFetch<ClickStatusApiResponse>(
+          `/${bot.id}/status`,
+          'GET',
+          undefined,
+          token.controller.signal,
+        );
+        if (!sync.canApplyRead(token)) return;
         setData(res);
         if (!silent) setError('');
-        if (!initializedDefaultsRef.current && res.config?.defaultInterval) {
-          initializedDefaultsRef.current = true;
-          const def = String(res.config.defaultInterval);
-          setLeftIntervals((prev) => ({ ...prev, interval: def }));
-          setUseInterval(def);
-        }
       } catch (err) {
-        if (signal?.aborted) return;
+        if (!sync.canReportReadError(token)) return;
         if (!silent) {
           setError(err instanceof Error ? err.message : '读取操作状态失败');
         }
       } finally {
-        if (!signal?.aborted && !silent) setLoading(false);
+        parentSignal?.removeEventListener('abort', onParentAbort);
+        sync.endRead(token);
+        if (!parentSignal?.aborted && sync.shouldClearManualLoading(token)) setLoading(false);
       }
     },
     [bot.id],
   );
 
   useEffect(() => {
-    initializedDefaultsRef.current = false;
+    const sync = syncRef.current!;
+    sync.reset();
     setNotice('');
     setError('');
+    setLeftIntervals({});
+    setUseInterval(undefined);
     setPresetName('');
     setPresetFeedback(null);
     const controller = new AbortController();
@@ -169,32 +183,44 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
     }, 3000);
     return () => {
       controller.abort();
+      sync.reset();
       window.clearInterval(timer);
     };
   }, [bot.id, refreshStatus, refreshPresets]);
 
+  function applyFreshStatus(next: ClickStatusSnapshot, mutationSeq: number) {
+    if (!syncRef.current!.canApplyMutation(mutationSeq)) return;
+    setData((prev) => ({
+      online: true,
+      busy: next.pausedByBusy,
+      status: next,
+      config: prev?.config ?? {
+        reach: next.reach,
+        defaultInterval: DEFAULT_CLICK_INTERVAL,
+      },
+    }));
+  }
+
   async function runAction(request: ClickActionRequest) {
+    const sync = syncRef.current!;
     setSubmitting(true);
     setError('');
+    const mutationSeq = sync.beginMutation();
     try {
       const res = await clicksFetch<ClickActionResult>(`/${bot.id}/action`, 'POST', request);
-      setData((prev) => ({
-        online: true,
-        busy: res.status.pausedByBusy,
-        status: res.status,
-        config: prev?.config ?? {
-          reach: res.status.reach,
-          defaultInterval: DEFAULT_CLICK_INTERVAL,
-        },
-      }));
+      if (!sync.canApplyMutation(mutationSeq)) return;
+      applyFreshStatus(res.status, mutationSeq);
       if (res.ok) {
         setNotice(res.message);
       } else {
         setError(res.message);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '执行失败');
+      if (sync.canApplyMutation(mutationSeq)) {
+        setError(err instanceof Error ? err.message : '执行失败');
+      }
     } finally {
+      sync.endMutation();
       setSubmitting(false);
     }
   }
@@ -202,22 +228,17 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
   async function saveCurrentPreset() {
     const trimmed = presetName.trim();
     if (!trimmed) return;
+    const sync = syncRef.current!;
     setSubmitting(true);
     setPresetFeedback(null);
+    const mutationSeq = sync.beginMutation();
     try {
       const res = await clicksFetch<ClickPresetMutationResult>(`/${bot.id}/presets`, 'POST', {
         name: trimmed,
       });
+      if (!sync.canApplyMutation(mutationSeq)) return;
       if (res.status) {
-        setData((prev) => ({
-          online: true,
-          busy: res.status!.pausedByBusy,
-          status: res.status!,
-          config: prev?.config ?? {
-            reach: res.status!.reach,
-            defaultInterval: DEFAULT_CLICK_INTERVAL,
-          },
-        }));
+        applyFreshStatus(res.status, mutationSeq);
       }
       if (res.ok) {
         setPresetFeedback({ kind: 'success', text: res.message });
@@ -227,41 +248,42 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
         setPresetFeedback({ kind: 'error', text: res.message });
       }
     } catch (err) {
-      setPresetFeedback({
-        kind: 'error',
-        text: err instanceof Error ? err.message : '保存挂机预设失败',
-      });
+      if (sync.canApplyMutation(mutationSeq)) {
+        setPresetFeedback({
+          kind: 'error',
+          text: err instanceof Error ? err.message : '保存挂机预设失败',
+        });
+      }
     } finally {
+      sync.endMutation();
       setSubmitting(false);
     }
   }
 
   async function startSavedPreset(name: string) {
+    const sync = syncRef.current!;
     setSubmitting(true);
     setPresetFeedback(null);
+    const mutationSeq = sync.beginMutation();
     try {
       const res = await clicksFetch<ClickPresetMutationResult>(
         `/${bot.id}/presets/${encodeURIComponent(name)}/start`,
         'POST',
       );
+      if (!sync.canApplyMutation(mutationSeq)) return;
       if (res.status) {
-        setData((prev) => ({
-          online: true,
-          busy: res.status!.pausedByBusy,
-          status: res.status!,
-          config: prev?.config ?? {
-            reach: res.status!.reach,
-            defaultInterval: DEFAULT_CLICK_INTERVAL,
-          },
-        }));
+        applyFreshStatus(res.status, mutationSeq);
       }
       setPresetFeedback({ kind: res.ok ? 'success' : 'error', text: res.message });
     } catch (err) {
-      setPresetFeedback({
-        kind: 'error',
-        text: err instanceof Error ? err.message : '启动挂机预设失败',
-      });
+      if (sync.canApplyMutation(mutationSeq)) {
+        setPresetFeedback({
+          kind: 'error',
+          text: err instanceof Error ? err.message : '启动挂机预设失败',
+        });
+      }
     } finally {
+      sync.endMutation();
       setSubmitting(false);
     }
   }
@@ -311,7 +333,6 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
     }
   }
 
-  const status = data?.status ?? null;
   const reach = status?.reach ?? data?.config?.reach ?? DEFAULT_CLICK_REACH;
 
   const activeLeftMode: LeftModeKey | null = status?.attack
@@ -328,23 +349,22 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
       : leftMode === 'armorstand'
         ? DEFAULT_ARMOR_STAND_INTERVAL
         : (data?.config?.defaultInterval ?? DEFAULT_CLICK_INTERVAL);
-  const currentLeftRaw = leftIntervals[leftMode];
+  const currentLeftRaw = leftIntervals[leftMode] ?? String(leftFallback);
+  const useFallback = data?.config?.defaultInterval ?? DEFAULT_CLICK_INTERVAL;
+  const currentUseRaw = useInterval ?? String(useFallback);
   const parsedLeftInterval = parseIntervalInput(currentLeftRaw, leftFallback);
-  const parsedUseInterval = parseIntervalInput(
-    useInterval,
-    data?.config?.defaultInterval ?? DEFAULT_CLICK_INTERVAL,
-  );
+  const parsedUseInterval = parseIntervalInput(currentUseRaw, useFallback);
 
   const leftModeMeta: Record<LeftModeKey, { label: string; launchText: string; desc: string }> = {
     interval: {
       label: '普通周期',
       launchText: '启动周期左键',
-      desc: `按当前准星每隔设定 tick 攻击 ${reach} 格内实体（含玩家），对着方块或空气仅挥手不挖掘；可与周期右键同时运行。`,
+      desc: `按当前准星每隔设定 tick 攻击 ${reach} 格内实体（含玩家），对着方块或空气仅挥手不挖掘；可与周期右键同时运行，同 tick 冲突时右键优先（右键设为 1 tick 且持续命中时会一直跳过普通周期左键）。`,
     },
     armorstand: {
       label: '盔甲架',
       launchText: '启动盔甲架模式',
-      desc: `自动瞄准并攻击 ${reach} 格内最近盔甲架（忽略遮挡）；无盔甲架时主手右键最近可见音符盒一次，开启独立右键期间自动暂停。`,
+      desc: `自动瞄准并攻击 ${reach} 格内最近盔甲架（忽略遮挡）；无盔甲架时主手右键最近可见音符盒一次，盔甲架模式下右键模式不可用。`,
     },
     monster: {
       label: '怪物模式',
@@ -355,6 +375,7 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
 
   function handleLaunchLeft() {
     if (parsedLeftInterval === null) return;
+    setLeftIntervals((prev) => ({ ...prev, [leftMode]: String(parsedLeftInterval) }));
     if (leftMode === 'interval') {
       void runAction({ action: 'attack_interval', interval: parsedLeftInterval });
     } else if (leftMode === 'armorstand') {
@@ -366,6 +387,7 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
 
   function handleLaunchUse() {
     if (parsedUseInterval === null) return;
+    setUseInterval(String(parsedUseInterval));
     void runAction({
       action: 'use_interval',
       interval: parsedUseInterval,
@@ -381,17 +403,30 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
         ? { text: '已让路暂停', cls: 'accent' }
         : status.active
           ? { text: '运行中', cls: 'ok' }
-          : status.hasStoppedPlan
-            ? { text: '已暂停（可续上）', cls: 'accent' }
-            : { text: '空闲', cls: 'muted' };
+          : status.recovering
+            ? { text: '自动恢复中…', cls: 'accent' }
+            : status.hasStoppedPlan
+              ? { text: '已暂停（可续上）', cls: 'accent' }
+              : { text: '空闲', cls: 'muted' };
 
-  const canResume = Boolean(!status?.active && status?.hasStoppedPlan);
+  const canResume = Boolean(!status?.active && !status?.recovering && status?.hasStoppedPlan);
+  const armorStandActive = status?.attack?.target === 'armorstand';
+  const armorStandBlockedByUse = leftMode === 'armorstand' && Boolean(status?.use);
+  const canOperateRight = canOperate && !armorStandActive;
 
   return (
     <div className="clicks-panel">
-      {liteMode && (
+      {runtimeLiteMode && (
         <div className="alert warning">
-          当前 Bot 已开启「轻量挂机模式」（缺少地形与射线能力），无法使用左右键插件。请在「Bot 设置」中关闭轻量挂机模式并重启 Bot。
+          当前 Bot 已开启「轻量挂机模式」（缺少地形与射线能力），无法使用左右键插件。请在「Bot
+          设置」中关闭轻量挂机模式并重启 Bot。
+        </div>
+      )}
+
+      {pendingLiteRestart && (
+        <div className="alert warning">
+          已保存「轻量挂机模式」，将在重启 Bot
+          后生效；重启前仍可正常停止或取消当前运行中的左右键操作。
         </div>
       )}
 
@@ -403,7 +438,8 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
 
       {data?.busy && (
         <div className="alert warning">
-          {data.message || 'Bot 正在执行其他任务（如仓库扫描或背包操作），左右键周期点击已自动让路，不会抢占操作。'}
+          {data.message ||
+            'Bot 正在执行其他任务（如仓库扫描或背包操作），左右键周期点击已自动让路，不会抢占操作。'}
         </div>
       )}
 
@@ -451,11 +487,11 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
           </div>
 
           <div className="clicks-status-controls">
-            {status?.active ? (
+            {status?.active || status?.recovering ? (
               <button
                 type="button"
                 className="button secondary"
-                disabled={!canOperate}
+                disabled={!canStopOperate}
                 onClick={() => void runAction({ action: 'pause' })}
               >
                 <Pause size={15} />
@@ -475,7 +511,10 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
             <button
               type="button"
               className="button secondary"
-              disabled={!canOperate || (!status?.active && !status?.hasStoppedPlan)}
+              disabled={
+                !canStopOperate ||
+                (!status?.active && !status?.hasStoppedPlan && !status?.recovering)
+              }
               onClick={() => void runAction({ action: 'cancel' })}
             >
               <XCircle size={15} />
@@ -515,16 +554,32 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
                   {status.stoppedPlan.use.offhand ? ' · 副手' : ''}）{' '}
                 </span>
               )}
-              {status.stoppedPlan.weapon && (
+              {status.stoppedPlan.weapon ? (
                 <span>
                   武器（{status.stoppedPlan.weapon.displayName || status.stoppedPlan.weapon.name}）
                 </span>
+              ) : status.stoppedPlan.slot !== undefined ? (
+                <span>快捷栏 #{status.stoppedPlan.slot + 1}</span>
+              ) : null}
+            </div>
+            <div className="clicks-saved-right">
+              <span className="muted-text">
+                暂停点：{status.stoppedPlan.dimension} ({status.stoppedPlan.x.toFixed(1)},{' '}
+                {status.stoppedPlan.y.toFixed(1)}, {status.stoppedPlan.z.toFixed(1)})
+                {status.stoppedPlan.presetGuarded ? ' · 预设离线/在线定点保护' : ''}
+              </span>
+              {status.active && (
+                <button
+                  type="button"
+                  className="button secondary clicks-inline-resume"
+                  disabled={!canOperate}
+                  onClick={() => void runAction({ action: 'resume' })}
+                >
+                  <Play size={13} />
+                  续上保留动作
+                </button>
               )}
             </div>
-            <span className="muted-text">
-              暂停点：{status.stoppedPlan.dimension} ({status.stoppedPlan.x.toFixed(1)},{' '}
-              {status.stoppedPlan.y.toFixed(1)}, {status.stoppedPlan.z.toFixed(1)})
-            </span>
           </div>
         )}
       </section>
@@ -541,7 +596,9 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
               </h2>
               <p>仅主手 · 三种周期模式互斥替换</p>
             </div>
-            <span className={`pill ${status?.attack ? (status.attackPausedByUse ? 'accent' : 'ok') : 'muted'}`}>
+            <span
+              className={`pill ${status?.attack ? (status.attackPausedByUse ? 'accent' : 'ok') : 'muted'}`}
+            >
               {status?.attack ? formatActionLabel(status.attack, true) : '未运行'}
             </span>
           </div>
@@ -595,7 +652,12 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
               <button
                 type="button"
                 className="button clicks-launch-btn"
-                disabled={!canOperate || parsedLeftInterval === null}
+                disabled={!canOperate || parsedLeftInterval === null || armorStandBlockedByUse}
+                title={
+                  armorStandBlockedByUse
+                    ? '右键模式运行中，请先停止右键后再开启盔甲架模式'
+                    : undefined
+                }
                 onClick={handleLaunchLeft}
               >
                 <Play size={15} />
@@ -616,7 +678,7 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
               <button
                 type="button"
                 className="button secondary"
-                disabled={!canOperate || !status?.attack}
+                disabled={!canStopOperate || !status?.attack}
                 onClick={() => void runAction({ action: 'attack_stop', remember: true })}
               >
                 <Square size={14} />
@@ -637,7 +699,11 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
               <p>同 tick 冲突时右键优先 · 支持空手触发音符盒</p>
             </div>
             <span className={`pill ${status?.use ? 'ok' : 'muted'}`}>
-              {status?.use ? formatActionLabel(status.use, true) : '未运行'}
+              {armorStandActive
+                ? '盔甲架模式不可用'
+                : status?.use
+                  ? formatActionLabel(status.use, true)
+                  : '未运行'}
             </span>
           </div>
 
@@ -648,6 +714,7 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
                 role="tab"
                 aria-selected={!useOffhand}
                 className={`clicks-seg-btn ${!useOffhand ? 'selected' : ''}`}
+                disabled={armorStandActive}
                 onClick={() => setUseOffhand(false)}
               >
                 主手
@@ -660,6 +727,7 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
                 role="tab"
                 aria-selected={useOffhand}
                 className={`clicks-seg-btn ${useOffhand ? 'selected' : ''}`}
+                disabled={armorStandActive}
                 onClick={() => setUseOffhand(true)}
               >
                 副手（offhand）
@@ -668,7 +736,17 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
             </div>
 
             <div className="clicks-mode-desc">
-              准星对准方块交互/放置、对准实体交互、对准空气使用{useOffhand ? '副手' : '主手'}物品并在下一 tick 自动松手；开启独立右键期间自动暂停盔甲架与怪物模式。
+              {armorStandActive ? (
+                '当前处于盔甲架模式，右键模式不可用；请先停止左键盔甲架模式后再使用右键。'
+              ) : (
+                <>
+                  准星对准方块交互/放置、对准实体交互、对准空气使用{useOffhand ? '副手' : '主手'}
+                  物品并在下一 tick
+                  自动松手；盔甲架模式下右键模式不可用，开启独立右键期间自动暂停怪物模式。同 tick
+                  冲突时右键优先，若设为 1 tick
+                  且持续命中，普通周期左键将被持续跳过（双侧并用建议右键间隔 ≥ 2 tick）。
+                </>
+              )}
             </div>
 
             <div className="clicks-launch-row">
@@ -680,7 +758,8 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
                   min={MIN_CLICK_INTERVAL}
                   max={MAX_CLICK_INTERVAL}
                   step={1}
-                  value={useInterval}
+                  disabled={armorStandActive}
+                  value={currentUseRaw}
                   onChange={(e) => setUseInterval(e.target.value)}
                 />
                 <span>tick</span>
@@ -692,7 +771,8 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
               <button
                 type="button"
                 className="button clicks-launch-btn"
-                disabled={!canOperate || parsedUseInterval === null}
+                disabled={!canOperateRight || parsedUseInterval === null}
+                title={armorStandActive ? '盔甲架模式下右键模式不可用' : undefined}
                 onClick={handleLaunchUse}
               >
                 <Play size={15} />
@@ -704,7 +784,8 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
               <button
                 type="button"
                 className="button secondary"
-                disabled={!canOperate}
+                disabled={!canOperateRight}
+                title={armorStandActive ? '盔甲架模式下右键模式不可用' : undefined}
                 onClick={() => void runAction({ action: 'use_once', offhand: useOffhand })}
               >
                 <MousePointerClick size={15} />
@@ -713,7 +794,7 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
               <button
                 type="button"
                 className="button secondary"
-                disabled={!canOperate || !status?.use}
+                disabled={!canStopOperate || !status?.use}
                 onClick={() => void runAction({ action: 'use_stop', remember: true })}
               >
                 <Square size={14} />
@@ -734,7 +815,8 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
             </h2>
             <p>
               按本 Bot 独立持久保存；记录当前位置、朝向、快捷栏 / 剑类武器指纹与周期左右键，回到{' '}
-              {PRESET_RADIUS} 格内可一键启动。
+              {PRESET_RADIUS} 格内可一键启动。预设启动后若在线偏离原点超过 {PRESET_RADIUS}{' '}
+              格或跨维度，将在下次点击前自动暂停并保留原点供手动续上（普通手动周期不加在线定点限制）。
             </p>
           </div>
           <span className="pill">{presets.length} 个预设</span>
@@ -938,7 +1020,7 @@ const clicksWebPlugin: WebPlugin = {
       id: 'panel',
       label: '左右键',
       icon: MousePointerClick,
-      Panel: ClicksBotPanel,
+      Panel: (props) => <ClicksBotPanel key={props.bot.id} {...props} />,
     },
   ],
   SettingsPanel: ClicksSettingsPanel,

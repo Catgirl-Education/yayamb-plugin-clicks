@@ -67,6 +67,13 @@ export type ClickActionRequest =
   | { action: 'resume' }
   | { action: 'cancel' };
 
+export type ClicksControlCommand =
+  | { action: 'status' }
+  | { action: 'attack_stop'; remember?: boolean }
+  | { action: 'use_stop'; remember?: boolean }
+  | { action: 'pause' }
+  | { action: 'cancel' };
+
 export type RunnerClickCommand =
   | ClickActionRequest
   | { action: 'preset_capture' }
@@ -82,28 +89,30 @@ export type ActiveClickSummary = {
   noteTriggered?: boolean;
 };
 
-export type SavedClickPlanSummary = {
-  attack?: {
-    mode: 'interval';
-    interval: number;
-    target?: AttackTarget;
+// 旧恢复档只有顶层的 presetGuarded 和 weapon，新档按侧记录来源。
+export type SavedRepeatedClicks = {
+  [K in ClickButton]?: NonNullable<PresetRepeatedClicks[K]> & {
+    fromPreset?: boolean;
+    usesWeapon?: boolean;
   };
-  use?: {
-    mode: 'interval';
-    interval: number;
-    offhand: boolean;
-  };
+};
+
+export type SavedClickPlanSummary = SavedRepeatedClicks & {
   dimension: string;
   x: number;
   y: number;
   z: number;
   yaw: number;
   pitch: number;
+  slot?: number;
   weapon?: PresetWeapon;
+  presetGuarded?: boolean;
 };
 
 export type ClickStatusSnapshot = {
   active: boolean;
+  recovering: boolean;
+  liteMode: boolean;
   attack: ActiveClickSummary | null;
   use: ActiveClickSummary | null;
   paused: boolean;
@@ -200,4 +209,98 @@ export function formatPresetClicksSummary(clicks: PresetRepeatedClicks): string[
     parts.push(`右：${clicks.use.interval} tick${clicks.use.offhand ? ' · 副手' : ''}`);
   }
   return parts;
+}
+
+export type StatusReadToken = {
+  controller: AbortController;
+  silent: boolean;
+  mutationSeq: number;
+  readSeq: number;
+};
+
+/**
+ * 前端状态轮询与写操作并发协调器：
+ * - 写操作在途时跳过静默轮询，且写操作立即中止在途读请求并独占推进 mutationSeq；
+ * - 慢静默轮询（超过 3s）尚未返回时不发起重复轮询、不中止在途轮询；
+ * - 读响应仅在未被中止、无在途写操作、且 mutationSeq 与 readSeq 均未变化时才允许写入界面；
+ * - 写响应仅校验 mutationSeq，不会被静默轮询覆盖或作废。
+ */
+export function createStatusSyncCoordinator() {
+  let mutationSeq = 0;
+  let inFlightMutations = 0;
+  let readSeq = 0;
+  let pollController: AbortController | null = null;
+  let manualReadController: AbortController | null = null;
+
+  return {
+    reset() {
+      mutationSeq += 1;
+      readSeq += 1;
+      inFlightMutations = 0;
+      pollController?.abort();
+      pollController = null;
+      manualReadController?.abort();
+      manualReadController = null;
+    },
+    beginRead(silent: boolean, parentSignal?: AbortSignal): StatusReadToken | null {
+      if (parentSignal?.aborted) return null;
+      if (silent) {
+        if (inFlightMutations > 0 || pollController) return null;
+      } else {
+        pollController?.abort();
+        pollController = null;
+        manualReadController?.abort();
+        manualReadController = null;
+      }
+      const controller = new AbortController();
+      if (silent) pollController = controller;
+      else manualReadController = controller;
+      return {
+        controller,
+        silent,
+        mutationSeq,
+        readSeq: ++readSeq,
+      };
+    },
+    canApplyRead(token: StatusReadToken): boolean {
+      return (
+        !token.controller.signal.aborted &&
+        token.mutationSeq === mutationSeq &&
+        inFlightMutations === 0 &&
+        token.readSeq === readSeq
+      );
+    },
+    canReportReadError(token: StatusReadToken): boolean {
+      return (
+        !token.controller.signal.aborted &&
+        token.mutationSeq === mutationSeq &&
+        token.readSeq === readSeq
+      );
+    },
+    endRead(token: StatusReadToken) {
+      if (token.silent && pollController === token.controller) {
+        pollController = null;
+      }
+      if (!token.silent && manualReadController === token.controller) {
+        manualReadController = null;
+      }
+    },
+    shouldClearManualLoading(token: StatusReadToken): boolean {
+      return !token.silent && manualReadController === null;
+    },
+    beginMutation(): number {
+      inFlightMutations += 1;
+      pollController?.abort();
+      pollController = null;
+      manualReadController?.abort();
+      manualReadController = null;
+      return ++mutationSeq;
+    },
+    canApplyMutation(seq: number): boolean {
+      return seq === mutationSeq;
+    },
+    endMutation() {
+      inFlightMutations = Math.max(0, inFlightMutations - 1);
+    },
+  };
 }

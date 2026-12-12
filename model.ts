@@ -128,6 +128,23 @@ export const runnerClickCommandSchema = z.discriminatedUnion('action', [
   }),
 ]);
 
+export const clicksControlCommandSchema = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('status') }),
+  z.object({ action: z.literal('attack_stop'), remember: z.boolean().default(true) }),
+  z.object({ action: z.literal('use_stop'), remember: z.boolean().default(true) }),
+  z.object({ action: z.literal('pause') }),
+  z.object({ action: z.literal('cancel') }),
+]);
+
+export const clicksControlInputSchema = z.intersection(
+  clicksControlCommandSchema,
+  z.object({
+    reach: z.number().min(1).max(6).optional(),
+  }),
+);
+
+export type ClicksControlInput = z.infer<typeof clicksControlInputSchema>;
+
 export const runnerClickInputSchema = z.intersection(
   runnerClickCommandSchema,
   z.object({
