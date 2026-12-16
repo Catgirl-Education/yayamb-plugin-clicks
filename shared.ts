@@ -35,7 +35,13 @@ export type PresetRepeatedClicks = {
   };
 };
 
-export type ClickPresetData = {
+/** 旧预设与手动操作可不含视线校验信息。 */
+export type PresetView = {
+  eyeHeight?: number;
+  targetBlock?: { x: number; y: number; z: number };
+};
+
+export type ClickPresetData = PresetView & {
   dimension: string;
   x: number;
   y: number;
@@ -97,17 +103,18 @@ export type SavedRepeatedClicks = {
   };
 };
 
-export type SavedClickPlanSummary = SavedRepeatedClicks & {
-  dimension: string;
-  x: number;
-  y: number;
-  z: number;
-  yaw: number;
-  pitch: number;
-  slot?: number;
-  weapon?: PresetWeapon;
-  presetGuarded?: boolean;
-};
+export type SavedClickPlanSummary = SavedRepeatedClicks &
+  PresetView & {
+    dimension: string;
+    x: number;
+    y: number;
+    z: number;
+    yaw: number;
+    pitch: number;
+    slot?: number;
+    weapon?: PresetWeapon;
+    presetGuarded?: boolean;
+  };
 
 export type ClickStatusSnapshot = {
   active: boolean;

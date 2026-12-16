@@ -12,6 +12,7 @@ import {
   type ClickButton,
   type ClickMode,
   type ClickPresetData,
+  type PresetView,
   type ClickStatusSnapshot,
   type ClicksControlCommand,
   type SavedRepeatedClicks,
@@ -19,7 +20,8 @@ import {
   type SavedClickPlanSummary,
 } from './model.js';
 import {
-  getEntityScale,
+  aimedAtBox,
+  getEntityTarget,
   getEyeHeight,
   getEyePosition,
   targetAtCrosshair,
@@ -67,6 +69,30 @@ const LEASE_PROBE_MS = 1000;
 const RECONNECT_DELAY_MS = 500;
 const RECONNECT_RETRY_MS = 500;
 const RECONNECT_MAX_RETRIES = 6;
+const EYE_HEIGHT_TOLERANCE = 0.01;
+
+type PresetLook = PresetView & { yaw: number; pitch: number };
+type Sight = { eyeHeight: number; target: ClickTarget };
+
+function viewOf({ eyeHeight, targetBlock }: PresetView): PresetView {
+  return {
+    ...(eyeHeight !== undefined ? { eyeHeight } : {}),
+    ...(targetBlock ? { targetBlock: { ...targetBlock } } : {}),
+  };
+}
+
+function presetLook(plan: PresetLook): PresetLook {
+  return { yaw: plan.yaw, pitch: plan.pitch, ...viewOf(plan) };
+}
+
+function presetActions(preset: ClickPresetData): SavedRepeatedClicks {
+  const { attack, use } = preset.clicks;
+  const origin = { fromPreset: true, usesWeapon: Boolean(preset.weapon) };
+  return {
+    ...(attack ? { attack: { ...attack, ...origin } } : {}),
+    ...(use ? { use: { ...use, ...origin } } : {}),
+  };
+}
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
   if (ms <= 0) return Promise.resolve(!signal.aborted);
@@ -152,7 +178,7 @@ export class ClickController {
   private sessionEpoch = 0;
   private controlEpoch = 0;
   private anchorSpot: { dimension: string; x: number; y: number; z: number } | null = null;
-  private anchorLook: { yaw: number; pitch: number } | null = null;
+  private anchorLook: PresetLook | null = null;
   private activeSlot: number | undefined;
   private activeWeapon: ReconnectRecoveryPlan['weapon'];
   private runningSnapshot: ReconnectRecoveryPlan | null = null;
@@ -539,14 +565,7 @@ export class ClickController {
     const blocked = this.checkReadyForClick();
     if (blocked) return { ok: false, message: blocked, status: this.status() };
 
-    const monster = Object.values(this.bot.entities ?? {})
-      .map((e) => e as ClickEntity)
-      .filter((entity) => this.isMonster(entity) && this.entityInReach(entity))
-      .sort(
-        (a, b) =>
-          a.position.distanceTo(this.bot.entity.position as never) -
-          b.position.distanceTo(this.bot.entity.position as never),
-      )[0];
+    const monster = this.nearestEntity(getEyePosition(this.bot), 'monster')?.entity;
 
     if (!monster) {
       return {
@@ -583,7 +602,11 @@ export class ClickController {
       const remaining = pending.clicks.attack ?? pending.clicks.use;
       if (remaining) {
         if (!remaining.usesWeapon) delete pending.weapon;
-        if (!remaining.fromPreset) delete pending.presetGuarded;
+        if (!remaining.fromPreset) {
+          delete pending.presetGuarded;
+          delete pending.eyeHeight;
+          delete pending.targetBlock;
+        }
         this.reconnectStore?.save(this.reconnectKey, pending);
       } else {
         this.clearReconnectPlan();
@@ -614,16 +637,20 @@ export class ClickController {
     return { ok: true, message, status: this.status() };
   }
 
-  pauseAll(): ClickActionResult {
-    this.controlEpoch += 1;
-    const saved = this.rememberStopped();
-    const pausedRecovering = !this.isActive() && Boolean(this.pendingReconnect);
+  private clearActivePlan(): void {
     this.clearRunningActions();
     this.activeWeapon = undefined;
     this.activeSlot = undefined;
     this.anchorSpot = null;
     this.anchorLook = null;
     this.clearReconnectPlan();
+  }
+
+  pauseAll(): ClickActionResult {
+    this.controlEpoch += 1;
+    const saved = this.rememberStopped();
+    const pausedRecovering = !this.isActive() && Boolean(this.pendingReconnect);
+    this.clearActivePlan();
     const message = pausedRecovering
       ? '已暂停自动恢复（已保留动作，可续上操作）'
       : saved
@@ -635,14 +662,9 @@ export class ClickController {
 
   cancelAll(): ClickActionResult {
     this.controlEpoch += 1;
-    this.clearRunningActions();
+    this.clearActivePlan();
     this.stoppedPlan = null;
     this.stoppedPlanEpoch = 0;
-    this.activeWeapon = undefined;
-    this.activeSlot = undefined;
-    this.anchorSpot = null;
-    this.anchorLook = null;
-    this.clearReconnectPlan();
     this.reason = '';
     this.trace?.('[clicks] 已取消操作并清除保留记录');
     return { ok: true, message: '已取消操作并清除保留记录', status: this.status() };
@@ -687,6 +709,64 @@ export class ClickController {
     return { ok: false, message: baseMessage, status: this.status() };
   }
 
+  private readSight(): Sight {
+    const eyeHeight = getEyeHeight(this.bot);
+    const eye = this.bot.entity.position.offset(0, eyeHeight, 0);
+    return { eyeHeight, target: targetAtCrosshair(this.bot, this.reach, undefined, false, eye) };
+  }
+
+  /** 装备前只检查眼高，转头完成后和预设右键发出前再复核实际准星。 */
+  private presetViewIssue(view: PresetView, sight?: Sight): string | null {
+    if (view.eyeHeight === undefined && !view.targetBlock) return null;
+    const height = sight?.eyeHeight ?? getEyeHeight(this.bot);
+    if (view.eyeHeight !== undefined && Math.abs(height - view.eyeHeight) > EYE_HEIGHT_TOLERANCE) {
+      return `眼高与预设不符（当前 ${height.toFixed(3)} 格，预设 ${view.eyeHeight.toFixed(3)} 格），请恢复原身高和姿态后续上`;
+    }
+    if (sight && view.targetBlock) {
+      const { x, y, z } = view.targetBlock;
+      const { target } = sight;
+      if (
+        target.kind !== 'block' ||
+        target.position.x !== x ||
+        target.position.y !== y ||
+        target.position.z !== z
+      ) {
+        return `准星未命中预设目标方块 (${x}, ${y}, ${z})，请核对站位、朝向和遮挡后续上`;
+      }
+    }
+    return null;
+  }
+
+  private restoredViewIssue(view: PresetView): string | null {
+    return this.presetViewIssue(view, view.targetBlock ? this.readSight() : undefined);
+  }
+
+  private pauseForView(issue: string, preset?: ClickPresetData): ClickActionResult {
+    this.controlEpoch += 1;
+    if (preset) {
+      // 启动失败保留本次请求的预设，不与上一轮已暂停的左右键混合。
+      this.sessionEpoch += 1;
+      this.stoppedPlanEpoch = this.sessionEpoch;
+      this.stoppedPlan = {
+        ...presetActions(preset),
+        dimension: preset.dimension,
+        x: preset.x,
+        y: preset.y,
+        z: preset.z,
+        ...presetLook(preset),
+        slot: preset.slot,
+        presetGuarded: true,
+        ...(preset.weapon ? { weapon: { ...preset.weapon } } : {}),
+      };
+    } else if (this.isActive()) {
+      this.rememberStopped();
+    }
+    this.clearActivePlan();
+    this.reason = `已暂停：${issue}`;
+    this.trace?.(`[clicks] ${this.reason}`);
+    return { ok: false, message: this.reason, status: this.status() };
+  }
+
   async resumeStopped(taskSignal?: AbortSignal): Promise<ClickActionResult> {
     const plan = this.stoppedPlan;
     if (!plan) {
@@ -729,6 +809,9 @@ export class ClickController {
       };
     }
 
+    const look = this.anchorLook ?? plan;
+    const viewIssue = this.presetViewIssue(look);
+    if (viewIssue) return this.pauseForView(viewIssue);
     const startControlEpoch = this.controlEpoch;
     const hadActive = this.isActive();
     const prevSlot = this.readValidQuickBarSlot();
@@ -806,7 +889,6 @@ export class ClickController {
       }
 
       mutatedLook = true;
-      const look = this.anchorLook ?? plan;
       await this.bot.look(look.yaw, look.pitch, true);
       if (!canStillResume()) {
         return this.stopAfterFailedTransition(
@@ -829,6 +911,9 @@ export class ClickController {
           prevSlot,
         );
       }
+
+      const issue = this.restoredViewIssue(look);
+      if (issue) return this.pauseForView(issue);
 
       // 全部异步校验通过后再同步切槽位并提交新状态，避免失败时污染旧动作。
       this.releaseUse();
@@ -854,7 +939,7 @@ export class ClickController {
         };
       }
       if (guarded) {
-        this.anchorLook = { yaw: plan.yaw, pitch: plan.pitch };
+        this.anchorLook = presetLook(plan);
       }
       this.activeSlot = this.readValidQuickBarSlot() ?? plan.slot;
       this.reason = '';
@@ -981,7 +1066,11 @@ export class ClickController {
 
     const held = this.bot.heldItem as InventoryItemLike | null | undefined;
     const weapon = readPresetWeapon(held, this.resolveItemDisplayName(held, 36 + slot));
+    const { eyeHeight, target } = this.readSight();
+    const block = target.kind === 'block' ? target.position : null;
     const capture: ClickPresetData = {
+      eyeHeight,
+      ...(block ? { targetBlock: { x: block.x, y: block.y, z: block.z } } : {}),
       dimension,
       x: pos.x,
       y: pos.y,
@@ -1076,6 +1165,8 @@ export class ClickController {
       };
     }
 
+    const viewIssue = this.presetViewIssue(preset);
+    if (viewIssue) return this.pauseForView(viewIssue, preset);
     const startControlEpoch = this.controlEpoch;
     const hadActive = this.isActive();
     const prevSlot = this.readValidQuickBarSlot();
@@ -1156,6 +1247,9 @@ export class ClickController {
         );
       }
 
+      const issue = this.restoredViewIssue(preset);
+      if (issue) return this.pauseForView(issue, preset);
+
       // 全部校验通过后再先切槽位（若抛错走统一清理防止旧快照复活），再清旧动作并提交新预设。
       if (!weapon) {
         mutatedItem = true;
@@ -1167,32 +1261,7 @@ export class ClickController {
       this.stoppedPlan = null;
       this.stoppedPlanEpoch = 0;
       this.sessionEpoch += 1;
-      const boundWeapon = Boolean(weapon);
-      if (preset.clicks.attack) {
-        const atk = preset.clicks.attack;
-        this.actions.attack = {
-          mode: 'interval',
-          interval: atk.interval,
-          remaining: atk.interval,
-          offhand: false,
-          armorStand: atk.target === 'armorstand' || undefined,
-          monster: atk.target === 'monster' ? true : undefined,
-          located: atk.target === 'monster' || undefined,
-          fromPreset: true,
-          usesWeapon: boundWeapon || undefined,
-        };
-      }
-      if (preset.clicks.use) {
-        const use = preset.clicks.use;
-        this.actions.use = {
-          mode: 'interval',
-          interval: use.interval,
-          remaining: use.interval,
-          offhand: use.offhand,
-          fromPreset: true,
-          usesWeapon: boundWeapon || undefined,
-        };
-      }
+      this.restoreActions(presetActions(preset));
       this.activeWeapon = weapon;
       this.activeSlot = this.readValidQuickBarSlot() ?? preset.slot;
       this.anchorSpot = {
@@ -1201,7 +1270,7 @@ export class ClickController {
         y: preset.y,
         z: preset.z,
       };
-      this.anchorLook = { yaw: preset.yaw, pitch: preset.pitch };
+      this.anchorLook = presetLook(preset);
       this.reason = '';
       this.pausedByBusy = false;
       this.syncRunningSnapshot(true);
@@ -1411,6 +1480,8 @@ export class ClickController {
       if (!this.reachSyncedFromApi && plan.reach !== undefined) {
         this.setReach(plan.reach);
       }
+      const viewIssue = this.presetViewIssue(plan);
+      if (viewIssue) return fallbackToStopped(viewIssue);
       const weapon = plan.weapon;
       if (weapon) {
         if (!isPresetWeapon(weapon)) {
@@ -1441,6 +1512,8 @@ export class ClickController {
         return;
       }
 
+      const issue = this.restoredViewIssue(plan);
+      if (issue) return fallbackToStopped(issue);
       if (!plan.weapon && plan.slot !== undefined) {
         this.releaseUse();
         this.bot.setQuickBarSlot(plan.slot);
@@ -1456,7 +1529,7 @@ export class ClickController {
         y: plan.y,
         z: plan.z,
       };
-      this.anchorLook = guarded ? { yaw: plan.yaw, pitch: plan.pitch } : null;
+      this.anchorLook = guarded ? presetLook(plan) : null;
       this.pausedByBusy = false;
       this.reason = plan.weapon
         ? `掉线重连后已校验武器「${weaponDisplayLabel(plan.weapon)}」并自动恢复周期操作`
@@ -1494,7 +1567,7 @@ export class ClickController {
       ...(slot !== undefined ? { slot } : {}),
       reach: this.reach,
       ...(weapon ? { weapon: { ...weapon } } : {}),
-      ...(guarded ? { presetGuarded: true } : {}),
+      ...(guarded ? { presetGuarded: true, ...viewOf(this.anchorLook ?? {}) } : {}),
       ...(this.launchId !== undefined ? { launchId: this.launchId } : {}),
       ...(this.pluginEpoch !== undefined ? { pluginEpoch: this.pluginEpoch } : {}),
       savedAt: new Date().toISOString(),
@@ -1589,7 +1662,7 @@ export class ClickController {
       pitch: anchor.pitch,
       slot: anchor.slot ?? plan.slot ?? prev?.slot,
       ...(weapon ? { weapon: { ...weapon } } : {}),
-      ...(guarded ? { presetGuarded: true } : {}),
+      ...(guarded ? { presetGuarded: true, ...viewOf(anchor) } : {}),
     };
     this.stoppedPlanEpoch = this.sessionEpoch;
     return true;
@@ -1925,7 +1998,16 @@ export class ClickController {
 
         let used = false;
         if (rightDue && right && this.actions.use === right) {
-          used = this.performUse(targetAtCrosshair(this.bot, this.reach), right.offhand);
+          const sight = this.readSight();
+          // 重连时缩放属性、姿态或区块可能晚于恢复回执到达，必须校验本次实际发包的目标。
+          if (right.fromPreset && this.anchorLook) {
+            const issue = this.presetViewIssue(this.anchorLook, sight);
+            if (issue) {
+              this.pauseForView(issue);
+              return;
+            }
+          }
+          used = this.performUse(sight.target, right.offhand);
           if (right.mode === 'once') delete this.actions.use;
         }
 
@@ -2020,29 +2102,24 @@ export class ClickController {
   private async attackArmorStand(action: InternalAction, actionSignal: AbortSignal): Promise<void> {
     this.aiming = true;
     try {
-      const candidates = Object.values(this.bot.entities ?? {})
-        .map((e) => e as ClickEntity)
-        .filter((entity) => this.armorStandInReach(entity))
-        .sort(
-          (a, b) =>
-            a.position.distanceTo(this.bot.entity.position as never) -
-            b.position.distanceTo(this.bot.entity.position as never),
-        );
-
-      if (candidates.length > 0) action.noteTriggered = false;
-
-      for (const entity of candidates) {
-        const aim = entity.position.offset(0, (entity.height * getEntityScale(entity)) / 2, 0);
-        await this.lookAtFromEye(aim);
+      const eye = getEyePosition(this.bot);
+      const stand = this.nearestEntity(eye, 'armorstand');
+      if (stand) {
+        action.noteTriggered = false;
+        if (!(await this.lookAtFromEye(stand.center, eye))) return;
         if (!this.canAutoInteract(action, actionSignal)) return;
-        if (this.bot.entities[entity.id] === entity && this.armorStandInReach(entity)) {
+        const { entity } = stand;
+        const currentEye = getEyePosition(this.bot);
+        const current = this.armorStandInReach(entity, currentEye);
+        if (
+          this.bot.entities[entity.id] === entity &&
+          current &&
+          aimedAtBox(this.bot, currentEye, current)
+        ) {
           this.bot.attack(entity);
         }
-        return;
-      }
-
-      if (!action.noteTriggered) {
-        await this.useNearestNoteBlock(action, actionSignal);
+      } else if (!action.noteTriggered) {
+        await this.useNearestNoteBlock(action, actionSignal, eye);
       }
     } catch (err) {
       if (!this.sessionEnded && this.actions.attack === action && !actionSignal.aborted) {
@@ -2059,19 +2136,15 @@ export class ClickController {
     try {
       const entity = action.monster;
       if (!entity || entity === true) return;
-      if (
-        this.bot.entities[entity.id] !== entity ||
-        !this.isMonster(entity) ||
-        !this.entityInReach(entity)
-      ) {
+      const eye = getEyePosition(this.bot);
+      const target = this.entityInReach(entity, eye);
+      if (this.bot.entities[entity.id] !== entity || !this.isMonster(entity) || !target) {
         this.stop('attack', false);
         this.reason = '定位目标已消失或超出距离，请重新开启怪物模式';
         return;
       }
-
-      const aim = entity.position.offset(0, (entity.height * getEntityScale(entity)) / 2, 0);
-      await this.lookAtFromEye(aim);
-      if (this.actions.attack !== action) return;
+      const aimed = await this.lookAtFromEye(target.center, eye);
+      if (this.sessionEnded || this.actions.attack !== action || actionSignal.aborted) return;
       if (!this.canAutoInteract(action, actionSignal)) {
         if (this.actions.attack !== action) return;
         this.stop('attack', false);
@@ -2079,6 +2152,19 @@ export class ClickController {
         return;
       }
 
+      const currentEye = getEyePosition(this.bot);
+      const current = this.entityInReach(entity, currentEye);
+      if (
+        !aimed ||
+        this.bot.entities[entity.id] !== entity ||
+        !this.isMonster(entity) ||
+        !current ||
+        !aimedAtBox(this.bot, currentEye, current)
+      ) {
+        this.stop('attack', false);
+        this.reason = '定位目标无效或已超出距离，请重新开启怪物模式';
+        return;
+      }
       action.located = true;
       action.remaining = action.interval;
     } catch (err) {
@@ -2094,13 +2180,14 @@ export class ClickController {
   private async useNearestNoteBlock(
     action: InternalAction,
     actionSignal: AbortSignal,
+    eye: Vec3Like,
   ): Promise<void> {
     const noteId = this.bot.registry?.blocksByName?.note_block?.id;
     if (noteId === undefined || !this.canAutoInteract(action, actionSignal)) return;
 
-    const eye = getEyePosition(this.bot);
     // 搜索范围略大于交互距离，再用射线交点严格限制在 reach 格以内。
     const blocks = this.bot.findBlocks({
+      point: eye as Bot['entity']['position'],
       matching: noteId,
       maxDistance: Math.ceil(this.reach) + 2,
       count: 1024,
@@ -2110,7 +2197,7 @@ export class ClickController {
       .map((position) => {
         const pos = position as unknown as ReturnType<typeof getEyePosition>;
         const aim = pos.offset(0.5, 0.5, 0.5);
-        const hit = targetAtCrosshair(this.bot, this.reach, aim);
+        const hit = targetAtCrosshair(this.bot, this.reach, aim, false, eye);
         return { position: pos, aim, hit };
       })
       .filter(
@@ -2124,15 +2211,12 @@ export class ClickController {
       );
 
     for (const candidate of visible) {
-      await this.lookAtFromEye(candidate.aim);
+      if (!(await this.lookAtFromEye(candidate.aim, eye))) return;
       if (!this.canAutoInteract(action, actionSignal)) return;
-      // 转头期间如果新刷出盔甲架，交给下一 tick 优先攻击，不右键音符盒。
-      if (
-        Object.values(this.bot.entities ?? {}).some((e) => this.armorStandInReach(e as ClickEntity))
-      ) {
-        return;
-      }
-      const hit = targetAtCrosshair(this.bot, this.reach);
+      // 转头期间站位、形态或实体列表都可能变化，重新取眼位复核。
+      const currentEye = getEyePosition(this.bot);
+      if (this.nearestEntity(currentEye, 'armorstand')) return;
+      const hit = targetAtCrosshair(this.bot, this.reach, undefined, false, currentEye);
       if (
         hit.kind === 'block' &&
         hit.position.equals(candidate.position) &&
@@ -2141,7 +2225,7 @@ export class ClickController {
         if (this.performUse(hit, false)) {
           action.noteTriggered = true;
           this.trace?.(
-            `[clicks] 3 格内无盔甲架，已主手右键音符盒 (${candidate.position.x}, ${candidate.position.y}, ${candidate.position.z})`,
+            `[clicks] ${this.reach} 格内无盔甲架，已主手右键音符盒 (${candidate.position.x}, ${candidate.position.y}, ${candidate.position.z})`,
           );
         }
       }
@@ -2158,44 +2242,47 @@ export class ClickController {
     );
   }
 
-  /** 自动盔甲架模式仅检查眼睛到碰撞箱距离，忽略墙体与其他实体遮挡。 */
-  private armorStandInReach(entity: ClickEntity | undefined): boolean {
-    return Boolean(entity && entity.name === 'armor_stand' && this.entityInReach(entity));
+  /** 自动瞄准忽略墙体，但仍要求目标可点击、眼睛到碰撞箱的距离不超过射程。 */
+  private armorStandInReach(entity: ClickEntity, eye: Vec3Like) {
+    return entity?.name === 'armor_stand' ? this.entityInReach(entity, eye) : null;
   }
 
-  private entityInReach(entity: ClickEntity): boolean {
-    if (
-      entity === (this.bot.entity as unknown as ClickEntity) ||
-      entity.id === this.bot.entity?.id ||
-      entity.isValid === false ||
-      !entity.position ||
-      !Number.isFinite(entity.width) ||
-      !Number.isFinite(entity.height) ||
-      entity.width <= 0 ||
-      entity.height <= 0
-    ) {
-      return false;
+  private entityInReach(entity: ClickEntity, eye: Vec3Like) {
+    const target = getEntityTarget(this.bot, entity, eye);
+    return target && target.distance <= this.reach ? target : null;
+  }
+
+  private nearestEntity(eye: Vec3Like, kind: 'armorstand' | 'monster') {
+    let nearest: ReturnType<typeof getEntityTarget> = null;
+    for (const raw of Object.values(this.bot.entities ?? {})) {
+      const entity = raw as ClickEntity;
+      const target =
+        kind === 'armorstand'
+          ? this.armorStandInReach(entity, eye)
+          : this.isMonster(entity)
+            ? this.entityInReach(entity, eye)
+            : null;
+      if (target && (!nearest || target.distance < nearest.distance)) nearest = target;
     }
-    const eye = getEyePosition(this.bot);
-    const targetScale = getEntityScale(entity);
-    const half = (entity.width * targetScale) / 2;
-    const height = entity.height * targetScale;
-    const dx = Math.max(Math.abs(eye.x - entity.position.x) - half, 0);
-    const dy = Math.max(entity.position.y - eye.y, eye.y - entity.position.y - height, 0);
-    const dz = Math.max(Math.abs(eye.z - entity.position.z) - half, 0);
-    return Math.hypot(dx, dy, dz) <= this.reach;
+    return nearest;
   }
 
-  /**
-   * 通过补偿 Mineflayer 默认 eyeHeight 与真实眼高（含 generic.scale/姿态）的差值，
-   * 让 bot.lookAt 按真实视线起点精准对准目标点，同时保留对 bot.lookAt 钩子的兼容。
-   */
-  private async lookAtFromEye(aim: Vec3Like): Promise<void> {
-    const rawEye = (this.bot.entity as ClickEntity | undefined)?.eyeHeight;
-    const mfEye = typeof rawEye === 'number' && Number.isFinite(rawEye) ? rawEye : 1.62;
-    const realEye = getEyeHeight(this.bot);
-    const adjusted = Math.abs(mfEye - realEye) > 1e-6 ? aim.offset(0, mfEye - realEye, 0) : aim;
-    await this.bot.lookAt(adjusted as never, true);
+  /** 正常情况下保留 Mineflayer 的 lookAt 钩子，按真实眼位补偿。 */
+  private async lookAtFromEye(aim: Vec3Like, eye: Vec3Like): Promise<boolean> {
+    const { x, y, z } = aim.minus(eye);
+    const ground = Math.hypot(x, z);
+    const length = Math.hypot(ground, y);
+    if (!Number.isFinite(length) || length < 1e-9) return false;
+    const { eyeHeight, position, yaw } = this.bot.entity as ClickEntity;
+    if (ground < 1e-9 || typeof eyeHeight !== 'number' || !Number.isFinite(eyeHeight)) {
+      // 垂直方向没有唯一 yaw，保持原朝向。缺少默认眼高时 lookAt 本身会算出 NaN。
+      const heading = ground < 1e-9 ? (Number.isFinite(yaw) ? yaw : 0) : Math.atan2(-x, -z);
+      await this.bot.look(heading, Math.atan2(y, ground), true);
+    } else {
+      const offset = eyeHeight - (eye.y - position.y);
+      await this.bot.lookAt(aim.offset(0, offset, 0) as Bot['entity']['position'], true);
+    }
+    return true;
   }
 
   private blockNameAt(target: Extract<ClickTarget, { kind: 'block' }>): string {
@@ -2250,7 +2337,7 @@ export class ClickController {
         cursorX: hit.x,
         cursorY: hit.y,
         cursorZ: hit.z,
-        insideBlock: false,
+        insideBlock: target.insideBlock ?? false,
         sequence: 0,
         worldBorderHit: false,
       });

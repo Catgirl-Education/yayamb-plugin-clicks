@@ -313,17 +313,7 @@ function createClicksService(api: PluginApi): ClicksApiService {
     }
 
     // 校验武器字段合法性后，仅原子更新 weapon 字段并带微秒级 created_at/updated_at 乐观锁，防止并发删除报错或覆盖同名新预设。
-    clickPresetDataSchema.parse({
-      dimension: existing.dimension,
-      x: existing.x,
-      y: existing.y,
-      z: existing.z,
-      yaw: existing.yaw,
-      pitch: existing.pitch,
-      slot: existing.slot,
-      clicks: existing.clicks,
-      weapon: result.weapon,
-    });
+    clickPresetDataSchema.parse({ ...existing, weapon: result.weapon });
     const updated = await api.db.query(
       `UPDATE plugin_clicks_presets
        SET data = jsonb_set(data, '{weapon}', $3::jsonb, true),
@@ -373,17 +363,7 @@ function createClicksService(api: PluginApi): ClicksApiService {
       throw fail(`挂机预设「${name}」数据无效，请删除后重新保存`, 409, 'CONFLICT');
     }
 
-    const data: ClickPresetData = {
-      dimension: preset.dimension,
-      x: preset.x,
-      y: preset.y,
-      z: preset.z,
-      yaw: preset.yaw,
-      pitch: preset.pitch,
-      slot: preset.slot,
-      clicks: preset.clicks,
-      ...(preset.weapon ? { weapon: preset.weapon } : {}),
-    };
+    const data = clickPresetDataSchema.parse(preset);
     let result: ClickActionResult;
     try {
       // 写操作不静默重试，防止在退避窗口内被取消后旧请求重发又把动作重新启动。
