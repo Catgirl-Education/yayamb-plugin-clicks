@@ -16,14 +16,16 @@ import {
   type Command,
 } from '../../packages/shared/src/protocol.js';
 import type { PluginApi } from '../api.js';
-import { registerClicksRoutes, registerClicksV1Routes } from './api.js';
+import { checkPendingRecoveries, registerClicksRoutes, registerClicksV1Routes } from './api.js';
 import { createFileReconnectStore } from './reconnect.js';
 import type { ClickActionRequest, ClickStatusSnapshot } from './shared.js';
+import { readPresetWeapon } from './weapon.js';
 
 const apiRequire = createRequire(new URL('../../apps/api/package.json', import.meta.url));
 const Fastify = apiRequire('fastify') as () => PluginApi['app'];
 type Message =
   | ChildMessage
+  | { type: 'fixture_equip_waiting' }
   | { type: 'fixture_tick_done'; swingCount: number; useCount: number };
 
 function buildClicksFixtureSource(runnerPkgUrl: string): string {
@@ -55,6 +57,12 @@ require('mineflayer').createBot = () => {
   bot.chat = () => {};
   bot.players = {};
   bot.inventory = { items: () => [], slots: [] };
+  const sword = { name: 'diamond_sword' };
+  let finishEquip;
+  bot.equip = async item => {
+    await new Promise(resolve=>{finishEquip=resolve;process.send?.({type:'fixture_equip_waiting'})});
+    bot.heldItem = item;
+  };
   bot.username = 'TestPlayer';
   bot.health = 20;
   bot.food = 20;
@@ -96,6 +104,12 @@ require('mineflayer').createBot = () => {
   bot.quit = () => bot.emit('end', 'platform stop');
   process.on('message', (msg) => {
     if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'fixture_hold_sword') bot.heldItem=sword;
+    if (msg.type === 'fixture_stow_sword') {
+      bot.heldItem=null;
+      bot.inventory.items=()=>[sword];
+    }
+    if (msg.type === 'fixture_finish_equip') finishEquip?.();
     if (msg.type === 'fixture_tick') {
       const count = Number(msg.count || 1);
       for (let i = 0; i < count; i++) bot.emit('physicsTick');
@@ -196,7 +210,7 @@ test(
     await waitFor('state');
     let currentPlugins = [...plugins];
     const heartbeat = () => {
-      if (child.connected) child.send({ type: 'heartbeat', plugins: currentPlugins });
+      if (child.connected) child.send({ type: 'heartbeat', botId, plugins: currentPlugins });
     };
     heartbeat();
     timer = setInterval(heartbeat, 1000);
@@ -296,6 +310,113 @@ test(
       }
     }
 
+    const authorize = async () => {
+      const db = {
+        query: async (_sql: string, args: unknown[]) => ({
+          rows: args.length === 1 ? [{ id: botId }] : [{ config: { reach: 3 } }],
+        }),
+      } as unknown as PluginApi['db'];
+      await checkPendingRecoveries({ db, command: sendCommand });
+    };
+    // Explicit pause and the child's own seven-second timeout must both require fresh API approval.
+    const beforePause = await tick();
+    await plugin({ action: 'use_interval', interval: 1, offhand: false });
+    const duringActive = await tick();
+    assert.ok(duringActive.useCount > beforePause.useCount);
+
+    clearInterval(timer);
+    timer = undefined;
+    child.send({ type: 'pause', botId });
+    await delay(50);
+    const pausedBaseline = await tick();
+    for (let i = 0; i < 4; i++) {
+      assert.equal(
+        (await tick()).useCount,
+        pausedBaseline.useCount,
+        'paused child must not click while control lease is disconnected',
+      );
+    }
+
+    child.send({ type: 'heartbeat', botId });
+    await authorize();
+    assert.equal((await tick()).useCount, pausedBaseline.useCount);
+    heartbeat();
+    timer = setInterval(heartbeat, 1000);
+    await delay(1100);
+    assert.equal(
+      (await tick()).useCount,
+      pausedBaseline.useCount,
+      'cached assignment cannot restore clicks',
+    );
+    await authorize();
+    let recoveredStatus: ClickStatusSnapshot | undefined;
+    for (let attempts = 0; attempts < 50; attempts++) {
+      const res = await plugin({ action: 'status' });
+      const status = (res.result as { status: ClickStatusSnapshot }).status;
+      if (status.active && !status.recovering) {
+        recoveredStatus = status;
+        break;
+      }
+      await delay(25);
+    }
+    assert.ok(recoveredStatus?.active, 'verified recovery must auto-resume periodic clicks');
+    assert.equal(recoveredStatus?.use?.interval, 1);
+    assert.match(recoveredStatus?.reason ?? '', /控制后端恢复连接/);
+    const afterRecovery = await tick();
+    assert.ok(afterRecovery.useCount > pausedBaseline.useCount);
+    clearInterval(timer);
+    timer = undefined;
+    await delay(7250);
+    const beforeRenewal = await tick();
+    heartbeat();
+    timer = setInterval(heartbeat, 1000);
+    assert.equal((await tick()).useCount, beforeRenewal.useCount);
+    await authorize();
+    assert.ok((await tick()).useCount > beforeRenewal.useCount);
+    await plugin({ action: 'cancel' });
+
+    // Exercise the real withPluginAction lock: a rejected cancel cannot claim success.
+    child.send({ type: 'fixture_hold_sword' });
+    const applied = await plugin({
+      action: 'preset_apply',
+      preset: {
+        dimension: 'overworld',
+        x: 0,
+        y: 64,
+        z: 0,
+        yaw: 0,
+        pitch: 0,
+        slot: 0,
+        weapon: readPresetWeapon({ name: 'diamond_sword' }),
+        clicks: { attack: { mode: 'interval', interval: 20 } },
+      },
+    });
+    assert.equal((applied.result as { ok: boolean }).ok, true);
+    child.send({ type: 'pause', botId });
+    child.send({ type: 'fixture_stow_sword' });
+    heartbeat();
+    const waiting = waitFor('fixture_equip_waiting');
+    const restoring = authorize();
+    try {
+      await waiting;
+      const cancel = await app.inject({
+        method: 'POST',
+        url: `/api/plugins/clicks/${botId}/action`,
+        payload: { action: 'cancel' },
+      });
+      assert.equal(cancel.statusCode, 409);
+      assert.match(cancel.json().message, /未生效/);
+    } finally {
+      child.send({ type: 'fixture_finish_equip' });
+      await restoring;
+    }
+    assert.equal(
+      ((await plugin({ action: 'status' })).result as { status: ClickStatusSnapshot }).status
+        .active,
+      true,
+    );
+    await plugin({ action: 'cancel' });
+
     // Armor stand mode strictly blocks right-click actions in real child.js
     const armorStart = await plugin({ action: 'attack_armorstand', interval: 20 });
     assert.equal((armorStart.result as { ok: boolean }).ok, true);
@@ -313,6 +434,18 @@ test(
       'official prepare+suspend must preserve persisted clicks plan',
     );
     await sendLifecycle('resume');
+    heartbeat();
+    assert.equal(
+      ((await plugin({ action: 'status' })).result as { status: ClickStatusSnapshot }).status
+        .recovering,
+      true,
+    );
+    await authorize();
+    assert.equal(
+      ((await plugin({ action: 'status' })).result as { status: ClickStatusSnapshot }).status.attack
+        ?.target,
+      'armorstand',
+    );
 
     // Disabling clicks via heartbeat triggers official disable lifecycle and clears persisted plan
     currentPlugins = ['storage'];

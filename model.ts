@@ -104,6 +104,23 @@ export const clickActionRequestSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('cancel') }),
 ]);
 
+// 仅供插件 API 与 Runner 之间使用，严禁并入公开 action 或 status。
+export const recoveryCommandSchema = z.discriminatedUnion('action', [
+  z.strictObject({ action: z.literal('recovery_probe'), botId: z.string().uuid() }),
+  z.strictObject({
+    action: z.literal('recovery_confirm'),
+    botId: z.string().uuid(),
+    recoveryToken: z.string().uuid(),
+    reach: z.number().min(1).max(6),
+  }),
+]);
+export type RecoveryCommand = z.infer<typeof recoveryCommandSchema>;
+
+export const recoveryChallengeSchema = z.strictObject({
+  botId: z.string().uuid(),
+  recoveryToken: z.string().uuid().nullable(),
+});
+
 export const runnerClickCommandSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('status') }),
   z.object({ action: z.literal('attack_once') }),

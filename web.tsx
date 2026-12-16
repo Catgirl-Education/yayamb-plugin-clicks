@@ -205,6 +205,7 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
     const sync = syncRef.current!;
     setSubmitting(true);
     setError('');
+    setNotice('');
     const mutationSeq = sync.beginMutation();
     try {
       const res = await clicksFetch<ClickActionResult>(`/${bot.id}/action`, 'POST', request);
@@ -397,19 +398,23 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
 
   const overallBadge = !botOnline
     ? { text: 'Bot 离线', cls: 'muted' }
-    : !status
-      ? { text: loading ? '同步中…' : '未同步', cls: 'muted' }
-      : status.paused
-        ? { text: '已让路暂停', cls: 'accent' }
-        : status.active
-          ? { text: '运行中', cls: 'ok' }
-          : status.recovering
-            ? { text: '自动恢复中…', cls: 'accent' }
-            : status.hasStoppedPlan
-              ? { text: '已暂停（可续上）', cls: 'accent' }
-              : { text: '空闲', cls: 'muted' };
+    : data?.busy && data.message
+      ? { text: '状态待确认', cls: 'accent' }
+      : !status
+        ? { text: loading ? '同步中…' : '未同步', cls: 'muted' }
+        : status.paused
+          ? { text: '已让路暂停', cls: 'accent' }
+          : status.active
+            ? { text: '运行中', cls: 'ok' }
+            : status.recovering
+              ? { text: '自动恢复中…', cls: 'accent' }
+              : status.hasStoppedPlan
+                ? { text: '已暂停（可续上）', cls: 'accent' }
+                : { text: '空闲', cls: 'muted' };
 
   const canResume = Boolean(!status?.active && !status?.recovering && status?.hasStoppedPlan);
+  const waitingAttack = status?.recoveringSides?.includes('attack');
+  const waitingUse = status?.recoveringSides?.includes('use');
   const armorStandActive = status?.attack?.target === 'armorstand';
   const armorStandBlockedByUse = leftMode === 'armorstand' && Boolean(status?.use);
   const canOperateRight = canOperate && !armorStandActive;
@@ -468,7 +473,13 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
                 <Sword size={14} />
                 <span>左键</span>
                 <strong>
-                  {status ? formatActionLabel(status.attack) : loading ? '读取中…' : '—'}
+                  {waitingAttack
+                    ? '等待恢复'
+                    : status
+                      ? formatActionLabel(status.attack)
+                      : loading
+                        ? '读取中…'
+                        : '—'}
                 </strong>
                 {status?.attackPausedByUse && <span>（右键优先暂停中）</span>}
                 {status?.attack?.target === 'armorstand' && status.attack.noteTriggered && (
@@ -479,7 +490,13 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
                 <Hand size={14} />
                 <span>右键</span>
                 <strong>
-                  {status ? formatActionLabel(status.use) : loading ? '读取中…' : '—'}
+                  {waitingUse
+                    ? '等待恢复'
+                    : status
+                      ? formatActionLabel(status.use)
+                      : loading
+                        ? '读取中…'
+                        : '—'}
                 </strong>
               </div>
             </div>
@@ -599,7 +616,11 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
             <span
               className={`pill ${status?.attack ? (status.attackPausedByUse ? 'accent' : 'ok') : 'muted'}`}
             >
-              {status?.attack ? formatActionLabel(status.attack, true) : '未运行'}
+              {status?.attack
+                ? formatActionLabel(status.attack, true)
+                : waitingAttack
+                  ? '等待恢复'
+                  : '未运行'}
             </span>
           </div>
 
@@ -678,7 +699,7 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
               <button
                 type="button"
                 className="button secondary"
-                disabled={!canStopOperate || !status?.attack}
+                disabled={!canStopOperate || (!status?.attack && !waitingAttack)}
                 onClick={() => void runAction({ action: 'attack_stop', remember: true })}
               >
                 <Square size={14} />
@@ -703,7 +724,9 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
                 ? '盔甲架模式不可用'
                 : status?.use
                   ? formatActionLabel(status.use, true)
-                  : '未运行'}
+                  : waitingUse
+                    ? '等待恢复'
+                    : '未运行'}
             </span>
           </div>
 
@@ -794,7 +817,7 @@ function ClicksBotPanel({ bot, system }: BotWebContext) {
               <button
                 type="button"
                 className="button secondary"
-                disabled={!canStopOperate || !status?.use}
+                disabled={!canStopOperate || (!status?.use && !waitingUse)}
                 onClick={() => void runAction({ action: 'use_stop', remember: true })}
               >
                 <Square size={14} />

@@ -100,7 +100,7 @@ export type SavedRepeatedClicks = {
   [K in ClickButton]?: NonNullable<PresetRepeatedClicks[K]> & {
     fromPreset?: boolean;
     usesWeapon?: boolean;
-  };
+  } & (K extends 'attack' ? { noteTriggered?: boolean; located?: boolean } : unknown);
 };
 
 export type SavedClickPlanSummary = SavedRepeatedClicks &
@@ -119,6 +119,7 @@ export type SavedClickPlanSummary = SavedRepeatedClicks &
 export type ClickStatusSnapshot = {
   active: boolean;
   recovering: boolean;
+  recoveringSides?: ClickButton[];
   liteMode: boolean;
   attack: ActiveClickSummary | null;
   use: ActiveClickSummary | null;

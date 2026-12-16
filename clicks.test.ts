@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { createPluginLifecycle } from '../lifecycle.js';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,6 +15,7 @@ import { attachRunnerPlugins, type PluginContext } from '../runner.js';
 import type { PluginApi } from '../api.js';
 import clicksRunnerPlugin from './runner.js';
 import {
+  checkPendingRecoveries,
   migrateClicksTables,
   registerClicksRoutes,
   registerClicksV1Routes,
@@ -23,6 +26,7 @@ import {
   clickActionRequestSchema,
   clickPresetDataSchema,
   runnerClickInputSchema,
+  recoveryCommandSchema,
   createStatusSyncCoordinator,
   type ClickActionResult,
 } from './model.js';
@@ -748,7 +752,15 @@ test('pause/resume/cancel preserve and restore position-checked periodic actions
   ctrl.dispose();
 });
 
-test('yields cleanly while another task (e.g. storage scan) holds runAction lock, and stops permanently when control lease drops', async () => {
+async function authorizeRecovery(ctrl: ClickController, reach?: number) {
+  ctrl.handleControlReconnected();
+  assert.equal(ctrl.isActive(), false, 'heartbeat alone cannot authorize recovery');
+  const token = ctrl.getRecoveryToken();
+  assert.ok(token);
+  return ctrl.confirmRecovery(token, new AbortController().signal, reach);
+}
+
+test('yields cleanly while another task (e.g. storage scan) holds runAction lock, pauses on control lease drop, and auto-resumes after API approval', async () => {
   const mock = createMockBot();
   const ac = new AbortController();
   let state: 'ok' | 'busy' | 'disconnected' = 'ok';
@@ -780,18 +792,26 @@ test('yields cleanly while another task (e.g. storage scan) holds runAction lock
   assert.equal(mock.swings.length, 1);
   assert.equal(ctrl.status().pausedByBusy, false);
 
-  // Long interval action when API disconnects: lease probe stops clicks even before next click tick,
-  // and restarting API later does NOT auto-resume!
+  // Long interval action when API disconnects: lease probe pauses clicks and enters recovering,
+  // Full heartbeats and the lease probe cannot substitute for a fresh API approval.
   await ctrl.handle({ action: 'attack_interval', interval: 1200 });
   state = 'disconnected';
   await delay(60);
   assert.equal(ctrl.status().active, false);
+  assert.equal(ctrl.status().recovering, true);
   assert.match(ctrl.status().reason, /控制后端失联/);
+  await ctrl.stepTickForTest();
+  assert.equal(mock.swings.length, 1);
 
   state = 'ok';
-  await ctrl.stepTickForTest();
-  assert.equal(ctrl.status().active, false);
-  assert.equal(mock.swings.length, 1);
+  ctrl.handleControlReconnected();
+  await delay(70);
+  assert.equal(ctrl.isActive(), false);
+  await authorizeRecovery(ctrl);
+  assert.equal(ctrl.status().active, true);
+  assert.equal(ctrl.status().recovering, false);
+  assert.equal(ctrl.status().attack?.interval, 1200);
+  assert.match(ctrl.status().reason, /控制后端恢复连接后已自动续上周期操作/);
 
   ctrl.dispose();
 });
@@ -939,7 +959,24 @@ test('API and Open API v1 routes enforce authorizeBot, unwrap runner replies, an
 
   try {
     assert.ok(exposedService);
-
+    for (const action of ['recovery_probe', 'recovery_confirm']) {
+      const payload = {
+        action,
+        botId,
+        ...(action === 'recovery_confirm' ? { reach: 3, recoveryToken: randomUUID() } : {}),
+      };
+      assert.equal(clickActionRequestSchema.safeParse(payload).success, false);
+      assert.equal(runnerClickInputSchema.safeParse(payload).success, false);
+      await assert.rejects(exposedService.executeAction(botId, payload as never));
+      for (const prefix of ['/api/plugins/clicks', '/api/v1/plugins/clicks']) {
+        const resp = await app.inject({
+          method: 'POST',
+          url: `${prefix}/${botId}/action`,
+          payload,
+        });
+        assert.notEqual(resp.statusCode, 200);
+      }
+    }
     const statusRes = await app.inject({
       method: 'GET',
       url: `/api/plugins/clicks/${botId}/status`,
@@ -1155,23 +1192,22 @@ test('runner preset capture, weapon calibration, spot verification, auto-equip, 
 });
 
 test('preset HTTP and Open API v1 routes persist per-bot presets in PostgreSQL when DATABASE_URL is configured', async (t) => {
-  const { config } = await import('../../packages/shared/src/config.js');
-  const cfg = config({ requireToken: false });
-  if (!cfg.databaseUrl) {
+  // 不加载宿主配置，仅使用测试进程显式传入的临时数据库地址。
+  const databaseUrl = process.env.DATABASE_URL;
+  if (!databaseUrl) {
     t.skip('DATABASE_URL not configured');
     return;
   }
-  const { randomUUID } = await import('node:crypto');
   const { database, migrate } = await import('../../apps/api/src/db.js');
   const pluginsRequire = createRequire(new URL('../package.json', import.meta.url));
   const Fastify = pluginsRequire('fastify') as () => PluginApi['app'];
 
-  const admin = database(cfg.databaseUrl);
+  const admin = database(databaseUrl);
   const ownerId = randomUUID();
   const botId = randomUUID();
   const schema = 'test_clicks_' + ownerId.replaceAll('-', '');
   await admin.query('CREATE SCHEMA ' + schema);
-  const url = new URL(cfg.databaseUrl);
+  const url = new URL(databaseUrl);
   url.searchParams.set('options', '-c search_path=' + schema);
   const db = database(url.toString());
   const app = Fastify();
@@ -1277,7 +1313,96 @@ test('preset HTTP and Open API v1 routes persist per-bot presets in PostgreSQL w
       'test-bot',
       ownerId,
     ]);
-
+    await t.test(
+      'API recovery requires live PostgreSQL authorization, including a second read after the probe',
+      async () => {
+        const { controller, mock } = recoveryFixture(
+          undefined,
+          createMockBot({ heldItem: { name: 'stick' } }),
+        );
+        const sent: string[] = [];
+        let afterProbe: (() => Promise<unknown>) | undefined;
+        let confirmed: unknown;
+        const command: PluginApi['command'] = async (cmd) => {
+          if (cmd.type !== 'plugin' || cmd.id !== botId || cmd.plugin !== 'clicks')
+            throw Error('unexpected target');
+          const input = recoveryCommandSchema.parse(cmd.input);
+          sent.push(input.action);
+          if (input.action === 'recovery_probe') {
+            const recoveryToken = controller.getRecoveryToken();
+            await afterProbe?.();
+            return { ok: true, result: { botId, recoveryToken } };
+          }
+          confirmed = await controller.confirmRecovery(
+            input.recoveryToken,
+            new AbortController().signal,
+            input.reach,
+          );
+          return { ok: true, result: { ok: confirmed } };
+        };
+        const poll = async (expected: string[]) => {
+          sent.length = 0;
+          await checkPendingRecoveries({ db, command });
+          assert.deepEqual(sent, expected);
+        };
+        try {
+          await db.query(
+            "INSERT INTO plugin_settings(plugin_id,enabled,config) VALUES('clicks',true,$1) ON CONFLICT (plugin_id) DO UPDATE SET enabled=true, config=excluded.config",
+            [JSON.stringify({ reach: 4.5 })],
+          );
+          controller.start('use', 'interval', 1, false);
+          controller.handleControlDisconnected();
+          controller.handleControlReconnected();
+          await poll([]); // offline and not mounted
+          await db.query('UPDATE bots SET desired_online=true WHERE id=$1', [botId]);
+          await poll([]); // not mounted
+          await db.query('UPDATE bots SET modules=$2, desired_online=false WHERE id=$1', [
+            botId,
+            JSON.stringify({ plugins: ['clicks'] }),
+          ]);
+          await poll([]); // mounted but offline
+          await db.query('UPDATE bots SET desired_online=true WHERE id=$1', [botId]);
+          await db.query("UPDATE plugin_settings SET enabled=false WHERE plugin_id='clicks'");
+          await poll([]);
+          await db.query(
+            "UPDATE plugin_settings SET enabled=true, access_mode='admin_only' WHERE plugin_id='clicks'",
+          );
+          await poll([]);
+          await db.query('UPDATE users SET is_admin=true, disabled=true WHERE id=$1', [ownerId]);
+          await poll([]);
+          await db.query('UPDATE users SET disabled=false WHERE id=$1', [ownerId]);
+          afterProbe = () => db.query('UPDATE users SET is_admin=false WHERE id=$1', [ownerId]);
+          await poll(['recovery_probe']); // demotion between discovery and actual authorization
+          await db.query(
+            "UPDATE plugin_settings SET access_mode='bot_allowlist',allowed_bot_ids=$1 WHERE plugin_id='clicks'",
+            [JSON.stringify([randomUUID()])],
+          );
+          await poll([]);
+          await db.query("UPDATE plugin_settings SET allowed_bot_ids=$1 WHERE plugin_id='clicks'", [
+            JSON.stringify([botId]),
+          ]);
+          afterProbe = () =>
+            db.query("UPDATE plugin_settings SET allowed_bot_ids='[]' WHERE plugin_id='clicks'");
+          await poll(['recovery_probe']);
+          await db.query("UPDATE plugin_settings SET access_mode='all' WHERE plugin_id='clicks'");
+          afterProbe = () => db.query('UPDATE bots SET desired_online=false WHERE id=$1', [botId]);
+          await poll(['recovery_probe']);
+          await controller.stepTickForTest();
+          assert.equal(controller.status().recovering, true);
+          assert.deepEqual(mock.activates, []);
+          afterProbe = undefined;
+          await db.query('UPDATE bots SET desired_online=true WHERE id=$1', [botId]);
+          await poll(['recovery_probe', 'recovery_confirm']);
+          assert.equal(confirmed, true);
+          assert.equal(controller.status().reach, 4.5);
+          await controller.stepTickForTest();
+          assert.deepEqual(mock.activates, [false]);
+          await poll(['recovery_probe']); // no second confirmation for an active Bot
+        } finally {
+          controller.dispose();
+        }
+      },
+    );
     await registerClicksRoutes(makeApi(app));
     await app.register(
       async (scope) => {
@@ -1532,7 +1657,7 @@ test('reconnect falls back to resumable stoppedPlan when moved away or sword mis
   ctrlNoSword.dispose();
 });
 
-test('intentional stop, control lease loss, and single clicks never auto-resume on reconnect', async () => {
+test('intentional stop and single clicks never auto-resume, while control lease loss preserves and resumes periodic clicks safely', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'clicks-reconnect-test-'));
   try {
     const store1 = createFileReconnectStore(dir);
@@ -1555,8 +1680,11 @@ test('intentional stop, control lease loss, and single clicks never auto-resume 
     ctrlStop.dispose();
     assert.equal(createFileReconnectStore(dir).load('bot-file-1'), null);
 
-    // 2. Control lease loss (API disconnected 7s) clears file store
-    const mockLease = createMockBot({ position: new TestVec3(5, 64, 5) });
+    // 2. Control lease loss (API disconnected 7s) pauses & releases held use, keeps recovery plan, and resumes on control reconnect
+    const mockLease = createMockBot({
+      position: new TestVec3(5, 64, 5),
+      heldItem: { name: 'stick' },
+    });
     const acLease = new AbortController();
     let controlAlive = true;
     const ctrlLease = new ClickController({
@@ -1573,29 +1701,75 @@ test('intentional stop, control lease loss, and single clicks never auto-resume 
       leaseProbeMs: 0,
     });
     await ctrlLease.handle({ action: 'use_interval', interval: 1, offhand: false });
+    await ctrlLease.stepTickForTest();
+    assert.equal(mockLease.activates.length, 1);
+    assert.equal(mockLease.raw.usingHeldItem, true);
+
     controlAlive = false;
     await ctrlLease.stepTickForTest();
     assert.equal(ctrlLease.status().active, false);
-    assert.equal(createFileReconnectStore(dir).load('bot-file-2'), null);
+    assert.equal(ctrlLease.status().recovering, true);
+    assert.equal(mockLease.raw.usingHeldItem, false);
+    assert.ok(createFileReconnectStore(dir).load('bot-file-2'));
+
+    controlAlive = true;
+    await authorizeRecovery(ctrlLease);
+    assert.equal(ctrlLease.status().active, true);
+    assert.equal(ctrlLease.status().recovering, false);
+    assert.equal(ctrlLease.status().use?.interval, 1);
+    await ctrlLease.stepTickForTest();
+    assert.equal(mockLease.activates.length, 2);
     ctrlLease.dispose();
 
-    // 3. Single click never persists reconnect recovery
+    // 3. Single click never persists reconnect recovery and never enters control recovery
     const mockOnce = createMockBot({ position: new TestVec3(5, 64, 5) });
     const acOnce = new AbortController();
+    let onceControlAlive = true;
     const ctrlOnce = new ClickController({
       bot: mockOnce.bot,
       signal: acOnce.signal,
-      runAction: (task) => task(acOnce.signal),
+      runAction: async (task) => {
+        if (!onceControlAlive) throw new Error('Bot 或控制连接尚未就绪');
+        return task(acOnce.signal);
+      },
       reconnectKey: 'bot-file-3',
       reconnectStore: store1,
       reconnectDelayMs: 0,
       fallbackTickMs: 0,
       leaseProbeMs: 0,
     });
+    await ctrlOnce.handle({ action: 'attack_interval', interval: 10 });
+    await ctrlOnce.handle({ action: 'cancel' });
     await ctrlOnce.handle({ action: 'attack_once' });
     mockOnce.raw.emit('end', 'socketClosed');
     ctrlOnce.dispose();
     assert.equal(createFileReconnectStore(dir).load('bot-file-3'), null);
+
+    // Scheduled once-action via start('attack', 'once') also never enters control recovery
+    const mockScheduledOnce = createMockBot({ position: new TestVec3(5, 64, 5) });
+    const acScheduledOnce = new AbortController();
+    const ctrlScheduledOnce = new ClickController({
+      bot: mockScheduledOnce.bot,
+      signal: acScheduledOnce.signal,
+      runAction: async (task) => {
+        if (!onceControlAlive) throw new Error('Bot 或控制连接尚未就绪');
+        return task(acScheduledOnce.signal);
+      },
+      reconnectKey: 'bot-file-3b',
+      reconnectStore: store1,
+      reconnectDelayMs: 0,
+      fallbackTickMs: 0,
+      leaseProbeMs: 0,
+    });
+    ctrlScheduledOnce.start('attack', 'once', 1, false);
+    onceControlAlive = false;
+    ctrlScheduledOnce.handleControlDisconnected();
+    assert.equal(ctrlScheduledOnce.status().recovering, false);
+    assert.equal(createFileReconnectStore(dir).load('bot-file-3b'), null);
+    onceControlAlive = true;
+    await ctrlScheduledOnce.handleControlReconnected();
+    assert.equal(ctrlScheduledOnce.status().active, false);
+    ctrlScheduledOnce.dispose();
 
     // 4. Cross-process file persistence survives new store instance and waits for first heartbeat
     const mockCrash = createMockBot({ position: new TestVec3(8, 70, -4), yaw: 0.9, pitch: -0.1 });
@@ -1635,7 +1809,9 @@ test('intentional stop, control lease loss, and single clicks never auto-resume 
       leaseProbeMs: 0,
     });
     await ctrlRespawn.scheduleReconnectRecovery();
-    assert.equal(calls, 2);
+    assert.equal(calls, 1);
+    assert.equal(ctrlRespawn.status().recovering, true);
+    await authorizeRecovery(ctrlRespawn);
     assert.equal(ctrlRespawn.status().active, true);
     assert.equal(ctrlRespawn.status().attack?.target, 'armorstand');
     assert.equal(ctrlRespawn.status().attack?.interval, 22);
@@ -3745,7 +3921,7 @@ test('mixed actions keep the bound slot on resume, pause before using a replacem
   }
 });
 
-test('two-process cross-pool isolation keeps new launchId file intact on old pool exit while preserving same-launchId crash recovery (P2-6)', async () => {
+test('simulated pool with injected Bot identities and real processes keeps new launchId file intact on old pool exit while preserving API-authorized same-launchId recovery (P2-6)', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'clicks-two-proc-'));
   const botA = '88888888-8888-4888-8888-888888888888';
   const botB = '99999999-9999-4999-8999-999999999999';
@@ -3814,6 +3990,11 @@ test('two-process cross-pool isolation keeps new launchId file intact on old poo
       process.env.BOT_CONFIG = JSON.stringify({ id: ${JSON.stringify(botA)}, launchId: 'L-new', pluginEpochs: { clicks: 1 } });
       const rt = attachRunnerPlugins({ bot, describe: () => ({ name: 'x', displayName: 'x', count: 1 }) }, (t, s) => t(s), () => {}, { clicks: clicksRunnerPlugin }, ['clicks'], 'startup');
       await new Promise((r) => setTimeout(r, 650));
+      const botId = ${JSON.stringify(botA)};
+      process.emit('message', {type:'heartbeat', botId, plugins:['clicks']});
+      const {recoveryToken}=await rt.execute('clicks',{action:'recovery_probe', botId},new AbortController().signal);
+      if (!recoveryToken) throw Error('expected challenge for verified cold start');
+      await rt.execute('clicks',{action:'recovery_confirm',botId,recoveryToken,reach:3},new AbortController().signal);
       const st = await rt.execute('clicks', { action: 'status' }, new AbortController().signal);
       rt.close('shutdown');
       process.send({ active: st.status.active, interval: st.status.attack?.interval });
@@ -4844,5 +5025,1591 @@ test('an entity that shrinks away from the crosshair during a turn is not attack
       assert.deepEqual(attacks, [2]);
     }
     ctrl.dispose();
+  }
+});
+
+test('control disconnect recovery enforces drift, weapon, eye height and target block safety guards without blind clicks', async () => {
+  const sword: InventoryItemLike = {
+    name: 'diamond_sword',
+    displayName: '刷怪剑',
+    nbt: {
+      type: 'compound',
+      value: { Enchantments: { type: 'list', value: { type: 'compound', value: [] } } },
+    },
+  };
+
+  // A. Drift > 1.5 blocks during control disconnect -> downgrades to stoppedPlan on reconnect
+  const mockDrift = createMockBot({ position: new TestVec3(0, 64, 0), heldItem: sword });
+  const acDrift = new AbortController();
+  const ctrlDrift = new ClickController({
+    bot: mockDrift.bot,
+    signal: acDrift.signal,
+    runAction: (task) => task(acDrift.signal),
+    fallbackTickMs: 0,
+    leaseProbeMs: 0,
+  });
+  await ctrlDrift.handle({ action: 'attack_interval', interval: 1 });
+  ctrlDrift.handleControlDisconnected();
+  assert.equal(ctrlDrift.status().recovering, true);
+  mockDrift.raw.entity.position.set(10, 64, 0);
+  await authorizeRecovery(ctrlDrift);
+  assert.equal(ctrlDrift.status().active, false);
+  assert.equal(ctrlDrift.status().recovering, false);
+  assert.equal(ctrlDrift.status().hasStoppedPlan, true);
+  assert.match(ctrlDrift.status().reason, /控制后端恢复连接后未自动续上/);
+  assert.match(ctrlDrift.status().reason, /偏离原挂机点/);
+  await ctrlDrift.stepTickForTest();
+  assert.equal(mockDrift.swings.length, 0);
+  ctrlDrift.dispose();
+
+  // B. Missing bound preset weapon during control disconnect -> downgrades to stoppedPlan on reconnect
+  const mockWeapon = createMockBot({ position: new TestVec3(0, 64, 0), heldItem: sword });
+  const acWeapon = new AbortController();
+  const ctrlWeapon = new ClickController({
+    bot: mockWeapon.bot,
+    signal: acWeapon.signal,
+    runAction: (task) => task(acWeapon.signal),
+    fallbackTickMs: 0,
+    leaseProbeMs: 0,
+  });
+  const capturedWeapon = readPresetWeapon(sword, '刷怪剑');
+  assert.ok(capturedWeapon);
+  const applyRes = await ctrlWeapon.applyPreset({
+    dimension: 'overworld',
+    x: 0,
+    y: 64,
+    z: 0,
+    yaw: 0.4,
+    pitch: -0.1,
+    slot: 0,
+    weapon: capturedWeapon,
+    clicks: { attack: { mode: 'interval', interval: 1 } },
+  });
+  assert.equal(applyRes.ok, true);
+  ctrlWeapon.handleControlDisconnected();
+  mockWeapon.raw.heldItem = { name: 'stick' };
+  await authorizeRecovery(ctrlWeapon);
+  assert.equal(ctrlWeapon.status().active, false);
+  assert.equal(ctrlWeapon.status().recovering, false);
+  assert.equal(ctrlWeapon.status().hasStoppedPlan, true);
+  assert.match(ctrlWeapon.status().reason, /控制后端恢复连接后未自动续上/);
+  assert.match(ctrlWeapon.status().reason, /找不到与预设匹配的/);
+  await ctrlWeapon.stepTickForTest();
+  assert.equal(mockWeapon.swings.length, 0);
+  ctrlWeapon.dispose();
+
+  // C. Preset eyeHeight / targetBlock mismatch -> downgrades to stoppedPlan with 0 packets, restores after height fixed
+  const { bot, put, packets, scale } = offlineWorld();
+  put('oak_slab', 0, 64, 0);
+  put('note_block', 0, 66, -2);
+  put('stone', 0, 65, -2);
+  const ctrlView = offlineController(bot);
+  await ctrlView.handle({ action: 'use_interval', interval: 1 });
+  const { capture } = ctrlView.capturePreset();
+  assert.ok(capture?.targetBlock);
+  assert.equal((await ctrlView.applyPreset(capture)).ok, true);
+  ctrlView.handleControlDisconnected();
+  scale(0.75);
+  await authorizeRecovery(ctrlView);
+  assert.equal(ctrlView.status().active, false);
+  assert.equal(ctrlView.status().recovering, false);
+  assert.equal(ctrlView.status().hasStoppedPlan, true);
+  assert.match(ctrlView.status().reason, /控制后端恢复连接后未自动续上/);
+  assert.match(ctrlView.status().reason, /眼高/);
+  assert.deepEqual(packets, []);
+  ctrlView.dispose();
+});
+
+test('control disconnect recovery respects pause/cancel/split-stop/death/disconnect/busy/reconnect-handover boundaries', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'clicks-ctrl-recovery-bounds-'));
+  try {
+    const store = createFileReconnectStore(dir);
+
+    // 1. Idempotent handleControlDisconnected keeps pending plan and pauseAll cancels auto-recovery
+    const mockPause = createMockBot({ position: new TestVec3(0, 64, 0) });
+    const acPause = new AbortController();
+    const ctrlPause = new ClickController({
+      bot: mockPause.bot,
+      signal: acPause.signal,
+      runAction: (task) => task(acPause.signal),
+      reconnectKey: 'k-pause',
+      reconnectStore: store,
+      fallbackTickMs: 0,
+      leaseProbeMs: 0,
+    });
+    await ctrlPause.handle({ action: 'use_interval', interval: 5, offhand: false });
+    ctrlPause.handleControlDisconnected();
+    ctrlPause.handleControlDisconnected();
+    assert.equal(ctrlPause.status().recovering, true);
+    const paused = ctrlPause.handleControl({ action: 'pause' });
+    assert.equal(paused.status.reason, '');
+    assert.equal(paused.ok, true);
+    assert.equal(paused.status.recovering, false);
+    assert.equal(paused.status.hasStoppedPlan, true);
+    await ctrlPause.handleControlReconnected();
+    assert.equal(ctrlPause.status().active, false);
+    assert.equal(store.load('k-pause'), null);
+    ctrlPause.dispose();
+
+    // 2. cancelAll during control disconnect clears everything and prevents auto-resume
+    const mockCancel = createMockBot({ position: new TestVec3(0, 64, 0) });
+    const acCancel = new AbortController();
+    const ctrlCancel = new ClickController({
+      bot: mockCancel.bot,
+      signal: acCancel.signal,
+      runAction: (task) => task(acCancel.signal),
+      reconnectKey: 'k-cancel',
+      reconnectStore: store,
+      fallbackTickMs: 0,
+      leaseProbeMs: 0,
+    });
+    await ctrlCancel.handle({ action: 'attack_interval', interval: 3 });
+    ctrlCancel.handleControlDisconnected();
+    const cancelled = ctrlCancel.handleControl({ action: 'cancel' });
+    assert.equal(cancelled.status.recovering, false);
+    assert.equal(cancelled.status.hasStoppedPlan, false);
+    await ctrlCancel.handleControlReconnected();
+    assert.equal(ctrlCancel.status().active, false);
+    ctrlCancel.dispose();
+
+    // 3. Split-side stop during control recovery preserves remaining side only and moves stopped side to stoppedPlan
+    const mockSplit = createMockBot({ position: new TestVec3(0, 64, 0) });
+    const acSplit = new AbortController();
+    const ctrlSplit = new ClickController({
+      bot: mockSplit.bot,
+      signal: acSplit.signal,
+      runAction: (task) => task(acSplit.signal),
+      fallbackTickMs: 0,
+      leaseProbeMs: 0,
+    });
+    await ctrlSplit.handle({ action: 'attack_interval', interval: 2 });
+    await ctrlSplit.handle({ action: 'use_interval', interval: 4, offhand: false });
+    ctrlSplit.handleControlDisconnected();
+    const stopLeft = ctrlSplit.handleControl({ action: 'attack_stop', remember: true });
+    assert.equal(stopLeft.ok, true);
+    await authorizeRecovery(ctrlSplit);
+    assert.equal(ctrlSplit.status().active, true);
+    assert.equal(ctrlSplit.status().attack, null);
+    assert.equal(ctrlSplit.status().use?.interval, 4);
+    assert.equal(ctrlSplit.status().stoppedPlan?.attack?.interval, 2);
+    ctrlSplit.dispose();
+
+    // 4. Death/respawn during control recovery clears auto-recovery into stoppedPlan
+    const mockDeath = createMockBot({ position: new TestVec3(0, 64, 0) });
+    const acDeath = new AbortController();
+    const ctrlDeath = new ClickController({
+      bot: mockDeath.bot,
+      signal: acDeath.signal,
+      runAction: (task) => task(acDeath.signal),
+      reconnectKey: 'k-death',
+      reconnectStore: store,
+      fallbackTickMs: 0,
+      leaseProbeMs: 0,
+    });
+    await ctrlDeath.handle({ action: 'use_interval', interval: 6, offhand: false });
+    ctrlDeath.handleControlDisconnected();
+    mockDeath.raw.emit('death');
+    assert.equal(ctrlDeath.status().recovering, false);
+    assert.equal(ctrlDeath.status().hasStoppedPlan, true);
+    assert.equal(store.load('k-death'), null);
+    await ctrlDeath.handleControlReconnected();
+    assert.equal(ctrlDeath.status().active, false);
+    ctrlDeath.dispose();
+
+    // 5. Accidental socketClosed during control wait preserves disk store; intentional stop clears it
+    const mockDrop = createMockBot({ position: new TestVec3(1, 64, 1) });
+    const acDrop = new AbortController();
+    const ctrlDrop = new ClickController({
+      bot: mockDrop.bot,
+      signal: acDrop.signal,
+      runAction: (task) => task(acDrop.signal),
+      reconnectKey: 'k-drop',
+      reconnectStore: store,
+      fallbackTickMs: 0,
+      leaseProbeMs: 0,
+    });
+    await ctrlDrop.handle({ action: 'use_interval', interval: 5, offhand: false });
+    ctrlDrop.handleControlDisconnected();
+    mockDrop.raw.emit('end', 'socketClosed');
+    ctrlDrop.dispose();
+    assert.ok(store.load('k-drop'));
+
+    const mockPlatform = createMockBot({ position: new TestVec3(1, 64, 1) });
+    const acPlatform = new AbortController();
+    const ctrlPlatform = new ClickController({
+      bot: mockPlatform.bot,
+      signal: acPlatform.signal,
+      runAction: (task) => task(acPlatform.signal),
+      reconnectKey: 'k-platform',
+      reconnectStore: store,
+      fallbackTickMs: 0,
+      leaseProbeMs: 0,
+    });
+    await ctrlPlatform.handle({ action: 'use_interval', interval: 5, offhand: false });
+    ctrlPlatform.handleControlDisconnected();
+    mockPlatform.raw.emit('end', 'Stopped by platform');
+    ctrlPlatform.dispose();
+    assert.equal(store.load('k-platform'), null);
+
+    // 6. Busy during control reconnect yields up to reconnectMaxRetries then falls back to stoppedPlan
+    t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() });
+    const mockBusy = createMockBot({ position: new TestVec3(0, 64, 0) });
+    const acBusy = new AbortController();
+    let busyState: 'ok' | 'busy' = 'ok';
+    const ctrlBusy = new ClickController({
+      bot: mockBusy.bot,
+      signal: acBusy.signal,
+      runAction: async (task) => {
+        if (busyState === 'busy') throw new Error('Bot 动作正忙');
+        return task(acBusy.signal);
+      },
+      reconnectMaxRetries: 1,
+      fallbackTickMs: 0,
+      leaseProbeMs: 1000,
+    });
+    await ctrlBusy.handle({ action: 'attack_interval', interval: 2 });
+    ctrlBusy.handleControlDisconnected();
+    busyState = 'busy';
+    ctrlBusy.handleControlReconnected();
+    t.mock.timers.tick(1000);
+    await Promise.resolve();
+    assert.equal(ctrlBusy.status().recovering, true);
+    assert.equal(ctrlBusy.status().active, false);
+    busyState = 'ok';
+    await authorizeRecovery(ctrlBusy);
+    assert.equal(ctrlBusy.status().active, true);
+    assert.equal(ctrlBusy.status().recovering, false);
+    // Exhaust busy retries
+    ctrlBusy.handleControlDisconnected();
+    busyState = 'busy';
+    ctrlBusy.handleControlReconnected();
+    ctrlBusy.handleControlReconnected();
+    t.mock.timers.tick(1000);
+    await Promise.resolve();
+    assert.equal(ctrlBusy.status().recovering, true);
+    ctrlBusy.handleControlReconnected();
+    t.mock.timers.tick(1000);
+    await Promise.resolve();
+    assert.equal(ctrlBusy.status().recovering, false);
+    assert.equal(ctrlBusy.status().hasStoppedPlan, true);
+    assert.match(ctrlBusy.status().reason, /Bot 正在执行其他任务/);
+    ctrlBusy.dispose();
+    t.mock.timers.reset();
+
+    // 7. Game reconnect while control backend stays disconnected hands over to control recovery wait and resumes after authorization
+    store.save('k-handover', {
+      dimension: 'overworld',
+      x: 3,
+      y: 64,
+      z: 3,
+      yaw: 0.2,
+      pitch: 0,
+      clicks: { use: { mode: 'interval', interval: 7, offhand: false } },
+      savedAt: new Date().toISOString(),
+    });
+    const mockHandover = createMockBot({ position: new TestVec3(3, 64, 3) });
+    const acHandover = new AbortController();
+    let handoverAlive = false;
+    const ctrlHandover = new ClickController({
+      bot: mockHandover.bot,
+      signal: acHandover.signal,
+      runAction: async (task) => {
+        if (!handoverAlive) throw new Error('Bot 或控制连接尚未就绪');
+        return task(acHandover.signal);
+      },
+      reconnectKey: 'k-handover',
+      reconnectStore: store,
+      reconnectDelayMs: 0,
+      reconnectRetryMs: 0,
+      reconnectMaxRetries: 1,
+      fallbackTickMs: 0,
+      leaseProbeMs: 0,
+    });
+    await ctrlHandover.scheduleReconnectRecovery();
+    assert.equal(ctrlHandover.status().active, false);
+    assert.equal(ctrlHandover.status().recovering, true);
+    assert.match(ctrlHandover.status().reason, /控制后端失联/);
+    assert.ok(store.load('k-handover'));
+    handoverAlive = true;
+    await authorizeRecovery(ctrlHandover);
+    assert.equal(ctrlHandover.status().active, true);
+    assert.equal(ctrlHandover.status().recovering, false);
+    assert.equal(ctrlHandover.status().use?.interval, 7);
+    ctrlHandover.dispose();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runner IPC pause retains recovery plan and fresh approval resumes unless clicks disabled', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'clicks-ipc-control-recovery-'));
+  const prevDataDir = process.env.DATA_DIR;
+  const prevBotConfig = process.env.BOT_CONFIG;
+  const botId = '88888888-8888-4888-8888-888888888888';
+  process.env.DATA_DIR = dir;
+  process.env.BOT_CONFIG = JSON.stringify({
+    id: botId,
+    launchId: 'L-ipc-ctrl-1',
+    pluginEpochs: { clicks: 1 },
+  });
+  let runtime: ReturnType<typeof attachRunnerPlugins> | undefined;
+  try {
+    let controlAlive = true;
+    const mock = createMockBot({ position: new TestVec3(1, 64, 1), heldItem: { name: 'stick' } });
+    runtime = attachRunnerPlugins(
+      {
+        bot: mock.bot,
+        describe: (_, slot) => ({ name: 'item', displayName: 'item', count: 1, slot }),
+      },
+      async (task, s) => {
+        if (!controlAlive) throw new Error('Bot 或控制连接尚未就绪');
+        return task(s);
+      },
+      () => {},
+      { clicks: clicksRunnerPlugin },
+      ['clicks'],
+      'startup',
+    );
+    await delay(10);
+    await runtime.execute(
+      'clicks',
+      { action: 'use_interval', interval: 1, offhand: false },
+      new AbortController().signal,
+    );
+    mock.raw.emit('physicsTick');
+    await delay(10);
+    assert.equal(mock.activates.length, 1);
+
+    // Pause IPC stops immediately & preserves disk plan; physicsTick no longer runs while paused
+    controlAlive = false;
+    process.emit('message' as never, { type: 'pause', botId } as never);
+    assert.equal(mock.raw.listenerCount('physicsTick'), 0);
+    mock.raw.emit('physicsTick');
+    await delay(10);
+    assert.equal(mock.activates.length, 1);
+    assert.equal(mock.raw.usingHeldItem, false);
+    const key = reconnectStorageKey(botId, 'L-ipc-ctrl-1');
+    assert.ok(createFileReconnectStore(join(dir, 'plugins-data', 'clicks', 'reconnect')).load(key));
+    const pausedStatus = (
+      (await runtime.execute(
+        'clicks',
+        { action: 'status' },
+        new AbortController().signal,
+      )) as ClickActionResult
+    ).status;
+    assert.equal(pausedStatus.active, false);
+    assert.equal(pausedStatus.recovering, true);
+
+    // Runner may be forwarding cached plugin assignments. No current authorization yet.
+    controlAlive = true;
+    process.emit(
+      'message' as never,
+      {
+        type: 'heartbeat',
+        botId,
+        launchId: 'L-ipc-ctrl-1',
+        plugins: ['clicks'],
+        pluginEpochs: { clicks: 1 },
+      } as never,
+    );
+    await delay(20);
+    mock.raw.emit('physicsTick');
+    assert.equal(mock.activates.length, 1);
+    const send = async (input: unknown) =>
+      runtime!.execute('clicks', input, new AbortController().signal);
+    const challenge = (await send({ action: 'recovery_probe', botId })) as {
+      recoveryToken: string;
+    };
+    assert.ok(challenge.recoveryToken);
+    await assert.rejects(
+      send({
+        action: 'recovery_confirm',
+        botId: randomUUID(),
+        recoveryToken: challenge.recoveryToken,
+        reach: 3,
+      }),
+      /不匹配/,
+    );
+    const confirm = {
+      action: 'recovery_confirm',
+      botId,
+      recoveryToken: challenge.recoveryToken,
+      reach: 3,
+    };
+    assert.deepEqual(await send(confirm), { ok: true });
+    assert.deepEqual(await send(confirm), { ok: false });
+    const resumedStatus = (
+      (await runtime.execute(
+        'clicks',
+        { action: 'status' },
+        new AbortController().signal,
+      )) as ClickActionResult
+    ).status;
+    assert.equal(resumedStatus.active, true);
+    assert.equal(resumedStatus.recovering, false);
+    mock.raw.emit('physicsTick');
+    await delay(10);
+    assert.equal(mock.activates.length, 2);
+
+    // Disabling clicks in heartbeat after pause must clear disk plan and never resume
+    controlAlive = false;
+    process.emit('message' as never, { type: 'pause', botId } as never);
+    assert.ok(createFileReconnectStore(join(dir, 'plugins-data', 'clicks', 'reconnect')).load(key));
+    controlAlive = true;
+    process.emit(
+      'message' as never,
+      {
+        type: 'heartbeat',
+        botId,
+        launchId: 'L-ipc-ctrl-1',
+        plugins: [],
+        pluginEpochs: { clicks: 2 },
+      } as never,
+    );
+    await delay(20);
+    assert.equal(
+      createFileReconnectStore(join(dir, 'plugins-data', 'clicks', 'reconnect')).load(key),
+      null,
+    );
+  } finally {
+    runtime?.close();
+    if (prevDataDir === undefined) delete process.env.DATA_DIR;
+    else process.env.DATA_DIR = prevDataDir;
+    if (prevBotConfig === undefined) delete process.env.BOT_CONFIG;
+    else process.env.BOT_CONFIG = prevBotConfig;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function gate() {
+  let finish!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  return { waiting, finish };
+}
+
+test('real seven-second IPC silence releases use without needing a physics tick, probe or explicit pause', async () => {
+  const { controller, mock } = recoveryFixture(
+    undefined,
+    createMockBot({ heldItem: { name: 'stick' } }),
+  );
+  try {
+    controller.handleControlReconnected();
+    controller.start('use', 'interval', 1);
+    await controller.stepTickForTest();
+    assert.equal(mock.raw.usingHeldItem, true);
+    const started = Date.now();
+    await delay(7100);
+    assert.ok(Date.now() - started >= 7000);
+    assert.equal(mock.raw.usingHeldItem, false);
+    assert.equal(mock.getDeactivates(), 1);
+    assert.equal(controller.status().recovering, true);
+    assert.equal(controller.getRecoveryToken(), null);
+    mock.raw.entity.position.x = 100;
+    assert.equal(await authorizeRecovery(controller), false);
+    await controller.stepTickForTest();
+    assert.equal(mock.activates.length, 1);
+    assert.equal(controller.status().hasStoppedPlan, true);
+    assert.match(controller.status().reason, /偏离/);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test('late heartbeat checks the 6999/7000 ms boundary before renewal and rejects stale, expired and replayed approvals', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const { controller, store } = recoveryFixture();
+  const signal = new AbortController().signal;
+  try {
+    controller.handleControlReconnected();
+    controller.start('attack', 'interval', 1);
+    t.mock.timers.setTime(7999);
+    controller.handleControlReconnected();
+    assert.equal(controller.isActive(), true);
+    t.mock.timers.setTime(14999);
+    controller.handleControlReconnected();
+    assert.equal(controller.status().recovering, true);
+    const first = controller.getRecoveryToken();
+    assert.ok(first);
+    assert.equal(JSON.stringify(controller.status()).includes(first), false);
+    assert.equal(JSON.stringify(store.load('shared-key')).includes(first), false);
+    t.mock.timers.setTime(19999);
+    assert.equal(await controller.confirmRecovery(first, signal), false);
+    const second = controller.getRecoveryToken();
+    assert.ok(second && second !== first);
+    controller.handleControlDisconnected();
+    controller.handleControlReconnected();
+    assert.equal(await controller.confirmRecovery(second, signal), false);
+    const fresh = controller.getRecoveryToken();
+    assert.ok(fresh);
+    assert.equal(await controller.confirmRecovery(randomUUID(), signal), false);
+    assert.equal(await controller.confirmRecovery(fresh, signal), true);
+    assert.equal(await controller.confirmRecovery(fresh, signal), false);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test('new startup without verified launch identity never revives an old file, same-process reconnect still needs live authorization', async () => {
+  for (const source of ['startup', 'rollback', 'update', 'reconnect'] as const) {
+    const { controller, store, mock } = recoveryFixture();
+    controller.start('attack', 'interval', 1);
+    controller.handleControlDisconnected();
+    mock.raw.emit('end', 'socketClosed');
+    controller.dispose();
+    assert.equal(store.load('shared-key')?.requiresControlApproval, true);
+    const next = recoveryFixture(store);
+    try {
+      await next.controller.scheduleReconnectRecovery(source);
+      next.controller.handleControlReconnected();
+      await next.controller.stepTickForTest();
+      assert.equal(next.mock.swings.length, 0);
+      if (source === 'reconnect') {
+        assert.equal(await authorizeRecovery(next.controller), true);
+        await next.controller.stepTickForTest();
+        assert.equal(next.mock.swings.length, 1);
+      } else {
+        assert.equal(next.controller.getRecoveryToken(), null);
+        assert.equal(next.controller.status().hasStoppedPlan, true);
+        assert.equal(store.load('shared-key'), null);
+        assert.match(next.controller.status().reason, /无法确认/);
+        assert.equal((await next.controller.resumeStopped()).ok, true);
+      }
+    } finally {
+      next.controller.dispose();
+    }
+  }
+});
+
+test('death and respawn guard the reconnect delay, a one-shot release and a duplicate pause independently of ticks', async () => {
+  for (const phase of ['delay', 'release', 'duplicate'] as const) {
+    const mock = createMockBot({ heldItem: { name: 'stick' } });
+    const store = createMemoryReconnectStore();
+    store.save('pending', {
+      dimension: 'overworld',
+      x: 0,
+      y: 64,
+      z: 0,
+      yaw: 0,
+      pitch: 0,
+      clicks: { attack: { mode: 'interval', interval: 1 } },
+      savedAt: new Date().toISOString(),
+    });
+    const signal = new AbortController().signal;
+    const c = new ClickController({
+      bot: mock.bot,
+      signal,
+      runAction: async (task) => task(signal),
+      reconnectStore: store,
+      reconnectKey: 'pending',
+      reconnectDelayMs: phase === 'delay' ? 25 : 0,
+      requireRecoveryApproval: true,
+      leaseProbeMs: 0,
+      fallbackTickMs: 0,
+    });
+    try {
+      const pending = c.scheduleReconnectRecovery();
+      if (phase !== 'delay') {
+        await pending;
+        c.handleControlReconnected();
+        assert.equal(c.executeOnce('use').ok, true);
+        assert.equal(mock.raw.usingHeldItem, true);
+        if (phase === 'release') await c.stepTickForTest();
+        else c.handleControlDisconnected();
+        assert.equal(mock.raw.usingHeldItem, false);
+        assert.equal(mock.raw.listenerCount('physicsTick'), 0);
+      }
+      assert.equal(mock.raw.listenerCount('death'), 1);
+      assert.equal(mock.raw.listenerCount('respawn'), 1);
+      if (phase !== 'duplicate') mock.raw.emit('death');
+      mock.raw.emit('respawn');
+      // Keep the event loop alive for the unref'ed reconnect delay.
+      await Promise.all([pending, delay(30)]);
+      c.handleControlReconnected();
+      assert.equal(c.getRecoveryToken(), null);
+      assert.equal(c.status().recovering, false);
+      assert.equal(c.status().stoppedPlan?.attack?.interval, 1);
+      assert.match(c.status().reason, /死亡或切换维度/);
+      assert.equal(store.load('pending'), null);
+      assert.deepEqual(mock.swings, []);
+    } finally {
+      c.dispose();
+    }
+    for (const event of ['death', 'respawn', 'physicsTick', 'end'])
+      assert.equal(mock.raw.listenerCount(event), 0);
+  }
+});
+
+test('stopping the last waiting side clears the stale recovery reason and token, without removing remembered actions', async () => {
+  const { controller, store } = recoveryFixture();
+  try {
+    controller.start('attack', 'interval', 3);
+    controller.start('use', 'interval', 2);
+    controller.handleControlDisconnected();
+    controller.handleControlReconnected();
+    const token = controller.getRecoveryToken();
+    assert.ok(token);
+    assert.deepEqual(controller.status().recoveringSides, ['attack', 'use']);
+    assert.deepEqual(controller.stop('attack').status.recoveringSides, ['use']);
+    const final = controller.stop('use').status;
+    assert.equal(final.recovering, false);
+    assert.equal(final.reason, '');
+    assert.ok(final.stoppedPlan?.attack && final.stoppedPlan.use);
+    assert.equal(store.load('shared-key'), null);
+    assert.equal(await controller.confirmRecovery(token, new AbortController().signal), false);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test('armor stand note phase survives file round trips, control loss, and manual pause until another stand appears', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'clicks-note-phase-'));
+  const blocks = new Map([['0,65,-2', { name: 'note_block' }]]);
+  const bot = () => createMockBot({ position: new TestVec3(0.5, 64, 0.5), blocks });
+  const first = recoveryFixture(createFileReconnectStore(dir), bot());
+  try {
+    first.controller.startArmorStand(1);
+    await first.controller.stepTickForTest();
+    assert.equal(first.mock.packets.length, 1);
+    assert.equal(
+      createFileReconnectStore(dir).load('shared-key')?.clicks.attack?.noteTriggered,
+      true,
+    );
+    for (let i = 0; i < 2; i++) {
+      first.controller.handleControlDisconnected();
+      assert.equal(await authorizeRecovery(first.controller), true);
+      await first.controller.stepTickForTest();
+      assert.equal(first.mock.packets.length, 1);
+    }
+    first.controller.pauseAll();
+    assert.equal((await first.controller.resumeStopped()).ok, true);
+    await first.controller.stepTickForTest();
+    assert.equal(first.mock.packets.length, 1);
+    first.controller.handleControlDisconnected();
+    first.mock.raw.emit('end', 'socketClosed');
+    const next = recoveryFixture(createFileReconnectStore(dir), bot());
+    try {
+      await next.controller.scheduleReconnectRecovery();
+      assert.equal(await authorizeRecovery(next.controller), true);
+      await next.controller.stepTickForTest();
+      assert.deepEqual(next.mock.packets, []);
+      next.mock.raw.entities[2] = testEntity(2, 'armor_stand', new TestVec3(2, 64, 0.5));
+      await next.controller.stepTickForTest();
+      assert.deepEqual(next.mock.attacks, [2]);
+      assert.equal(
+        createFileReconnectStore(dir).load('shared-key')?.clicks.attack?.noteTriggered,
+        false,
+      );
+      delete next.mock.raw.entities[2];
+      await next.controller.stepTickForTest();
+      assert.equal(next.mock.packets.length, 1);
+    } finally {
+      next.controller.dispose();
+    }
+  } finally {
+    first.controller.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('unlocated monster targets are reselected and verified before the first attack after recovery', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'clicks-monster-phase-'));
+  const target = testEntity(2, 'zombie', new TestVec3(2, 64, 0));
+  const { controller: c, mock } = recoveryFixture(
+    createFileReconnectStore(dir),
+    createMockBot({ entities: { 2: target } }),
+  );
+  try {
+    assert.equal(c.startMonster(1).ok, true);
+    c.handleControlDisconnected();
+    assert.equal(createFileReconnectStore(dir).load('shared-key')?.clicks.attack?.located, false);
+    assert.equal(await authorizeRecovery(c), true);
+    assert.equal(c.status().attack?.located, false);
+    await c.stepTickForTest();
+    assert.equal(createFileReconnectStore(dir).load('shared-key')?.clicks.attack?.located, true);
+    assert.deepEqual(mock.attacks, []);
+    assert.deepEqual(mock.swings, []);
+    c.handleControlDisconnected();
+    assert.equal(await authorizeRecovery(c), true);
+    await c.stepTickForTest();
+    assert.deepEqual(mock.attacks, [2]);
+    c.startMonster(1);
+    c.handleControlDisconnected();
+    delete mock.raw.entities[2];
+    await authorizeRecovery(c);
+    await c.stepTickForTest();
+    assert.equal(c.isActive(), false);
+    assert.equal(c.status().stoppedPlan?.attack?.located, false);
+    assert.deepEqual(mock.swings, []);
+  } finally {
+    c.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a different target block alone blocks authorized recovery at identical eye height', async () => {
+  const blocks = new Map([['0,65,-2', { name: 'note_block' }]]);
+  const mock = createMockBot({ position: new TestVec3(0.5, 64, 0.5), blocks });
+  const c = offlineController(mock.bot);
+  try {
+    c.start('use', 'interval', 1);
+    const { capture } = c.capturePreset();
+    assert.ok(capture?.targetBlock);
+    assert.equal((await c.applyPreset(capture)).ok, true);
+    c.handleControlDisconnected();
+    blocks.set('0,65,-1', { name: 'stone' });
+    assert.equal(getEyeHeight(mock.bot), capture.eyeHeight);
+    assert.equal(await authorizeRecovery(c), false);
+    assert.match(c.status().reason, /目标方块/);
+    assert.ok(c.status().stoppedPlan?.use);
+    await c.stepTickForTest();
+    assert.deepEqual(mock.packets, []);
+    assert.deepEqual(mock.activates, []);
+  } finally {
+    c.dispose();
+  }
+});
+
+test('interrupted preset equip, look and manual resume keep pre-transition snapshots and ignore stale completions', async () => {
+  for (const mode of ['equip', 'look', 'resume'] as const) {
+    for (const reject of [true, false]) {
+      const sword = { name: 'diamond_sword' };
+      const mock = createMockBot({ yaw: 0.5, quickBarSlot: 4, inventoryItems: [sword] });
+      const { controller: c, store } = recoveryFixture(undefined, mock);
+      const slow = gate();
+      const entered = gate();
+      try {
+        c.start('use', 'interval', 17);
+        if (mode === 'resume') {
+          c.start('attack', 'interval', 5);
+          c.stop('attack');
+        }
+        const stall = async () => {
+          entered.finish();
+          await slow.waiting;
+          if (reject) throw Error('late result');
+        };
+        mock.raw.equip = async (item) => {
+          mock.raw.heldItem = item;
+          await stall();
+        };
+        mock.raw.look = async () => {
+          mock.raw.entity.yaw = 2.5;
+          await stall();
+        };
+        const pending =
+          mode === 'resume'
+            ? c.resumeStopped()
+            : c.applyPreset({
+                dimension: 'overworld',
+                x: 0,
+                y: 64,
+                z: 0,
+                yaw: 2.5,
+                pitch: 0,
+                slot: 1,
+                ...(mode === 'equip' ? { weapon: readPresetWeapon(sword) } : {}),
+                clicks: { attack: { mode: 'interval', interval: 2 } },
+              });
+        await entered.waiting;
+        c.handleControlDisconnected();
+        assert.equal(c.status().recovering, false);
+        assert.equal(c.status().stoppedPlan?.use?.interval, 17);
+        assert.equal(c.status().stoppedPlan?.yaw, 0.5);
+        assert.equal(c.status().stoppedPlan?.slot, 4);
+        if (mode === 'resume') assert.equal(c.status().stoppedPlan?.attack?.interval, 5);
+        assert.match(c.status().reason, /手动续上/);
+        c.handleControlReconnected();
+        assert.equal(c.getRecoveryToken(), null);
+        c.start('attack', 'interval', 9);
+        const successor = store.load('shared-key');
+        slow.finish();
+        assert.equal((await pending).ok, false);
+        assert.deepEqual(store.load('shared-key'), successor);
+        assert.equal(c.status().attack?.interval, 9);
+        assert.equal(c.status().use, null);
+      } finally {
+        slow.finish();
+        c.dispose();
+      }
+    }
+  }
+});
+
+test('in-flight confirmation cannot revive a cancelled, revoked, dead or superseded plan, even after another full heartbeat', async () => {
+  for (const event of ['cancel', 'disabled', 'death', 'pause', 'side', 'replaced'] as const) {
+    const { controller: c, mock, store } = recoveryFixture();
+    const slow = gate();
+    try {
+      c.start('attack', 'interval', 1);
+      c.start('use', 'interval', 2);
+      c.handleControlDisconnected();
+      mock.raw.look = async () => slow.waiting;
+      const running = authorizeRecovery(c);
+      assert.equal(c.getRecoveryToken(), null);
+      if (event === 'cancel') c.cancelAll();
+      if (event === 'disabled') c.handlePlatformStop();
+      if (event === 'death') mock.raw.emit('death');
+      if (event === 'pause') c.handleControlDisconnected();
+      if (event === 'side') c.stop('attack');
+      if (event === 'replaced') {
+        c.cancelAll();
+        c.start('attack', 'interval', 8);
+      }
+      c.handleControlReconnected();
+      slow.finish();
+      const accepted = await running;
+      if (event === 'side') {
+        assert.equal(accepted, true);
+        assert.equal(c.status().attack, null);
+        assert.equal(c.status().use?.interval, 2);
+        assert.equal(c.status().stoppedPlan?.attack?.interval, 1);
+      } else {
+        assert.equal(accepted, false);
+        if (event === 'replaced') {
+          assert.equal(store.load('shared-key')?.clicks.attack?.interval, 8);
+          continue;
+        }
+        assert.equal(c.isActive(), false);
+        if (event === 'pause') {
+          assert.equal(c.status().recovering, true);
+          assert.equal(await authorizeRecovery(c), true);
+        } else {
+          assert.equal(c.getRecoveryToken(), null);
+          assert.equal(store.load('shared-key'), null);
+        }
+      }
+    } finally {
+      slow.finish();
+      c.dispose();
+    }
+  }
+});
+
+test('reconnect and control recovery bound non-lease aborts, preserve paused-plugin plans and release stale signals', async () => {
+  for (const mode of ['reconnect', 'control', 'abortedSignal', 'paused'] as const) {
+    const mock = createMockBot();
+    const store = createMemoryReconnectStore();
+    const signal = new AbortController().signal;
+    let count = 0;
+    let paused = mode === 'paused';
+    const c = new ClickController({
+      bot: mock.bot,
+      signal,
+      reconnectStore: store,
+      reconnectKey: 'r',
+      reconnectDelayMs: 0,
+      reconnectMaxRetries: 2,
+      reconnectRetryMs: 0,
+      leaseProbeMs: 0,
+      fallbackTickMs: 0,
+      runAction: async (task) => {
+        if (paused) throw new Error('插件已暂停');
+        return task(signal);
+      },
+    });
+    store.save('r', {
+      dimension: 'overworld',
+      x: 0,
+      y: 64,
+      z: 0,
+      yaw: 0,
+      pitch: 0,
+      clicks: { attack: { mode: 'interval', interval: 1 } },
+      savedAt: new Date().toISOString(),
+    });
+    if (mode === 'control' || mode === 'abortedSignal') {
+      c.start('attack', 'interval', 1);
+      c.handleControlDisconnected();
+    }
+    const request = new AbortController();
+    mock.raw.look = async () => {
+      count++;
+      if (mode === 'abortedSignal') request.abort();
+      else if (mode !== 'paused') throw new DOMException('local failure', 'AbortError');
+    };
+    try {
+      if (mode === 'reconnect' || mode === 'paused') {
+        await c.scheduleReconnectRecovery();
+      } else {
+        for (let i = 0; i < 3; i++) {
+          c.handleControlReconnected();
+          const token = c.getRecoveryToken();
+          assert.ok(token);
+          assert.equal(
+            await c.confirmRecovery(
+              token,
+              mode === 'control' || i === 0 ? request.signal : AbortSignal.abort(),
+            ),
+            false,
+          );
+        }
+      }
+      assert.equal(c.isActive(), false);
+      if (mode === 'paused') {
+        assert.ok(store.load('r'));
+        c.handleControlReconnected();
+        assert.equal(c.getRecoveryToken(), null);
+        paused = false;
+        c.resumeAfterUpdate();
+        assert.equal(c.getRecoveryToken(), null);
+        assert.equal(await authorizeRecovery(c), true);
+      } else {
+        assert.equal(count, mode === 'abortedSignal' ? 1 : 3);
+        assert.equal(c.status().recovering, false);
+        assert.ok(c.status().stoppedPlan?.attack);
+        assert.match(c.status().reason, /中断/);
+        assert.equal(c.getRecoveryToken(), null);
+      }
+    } finally {
+      c.dispose();
+    }
+  }
+});
+
+function mockApiForRecovery(
+  dir: string,
+  id: string,
+  command: PluginApi['command'],
+  db: PluginApi['db'],
+) {
+  const require = createRequire(new URL('../package.json', import.meta.url));
+  const app = (require('fastify') as () => PluginApi['app'])();
+  const lifecycle = createPluginLifecycle('clicks');
+  app.addHook('onRequest', async (req) => {
+    (req as { user?: unknown }).user = { id: randomUUID(), is_admin: false, username: 'fixture' };
+  });
+  const api: PluginApi = {
+    app,
+    db,
+    command,
+    on: lifecycle.on,
+    dataDir: dir,
+    authorizeBot: async () => ({ id }),
+    getConfig: async () => ({ reach: 3 }) as never,
+    setConfig: async () => {},
+    getBotConfig: async () => ({}) as never,
+    setBotConfig: async () => {},
+    provideService: () => {},
+    getPluginService: () => undefined,
+    position: () => undefined,
+    async *task() {},
+  };
+  return { app, api, lifecycle };
+}
+
+async function runtimeFixture(mock = createMockBot({ heldItem: { name: 'stick' } })) {
+  const dir = mkdtempSync(join(tmpdir(), 'clicks-internal-'));
+  const prevConfig = process.env.BOT_CONFIG;
+  const prevDir = process.env.DATA_DIR;
+  const id = randomUUID();
+  const launchId = randomUUID();
+  process.env.BOT_CONFIG = JSON.stringify({ id, launchId, pluginEpochs: { clicks: 1 } });
+  process.env.DATA_DIR = dir;
+  const entered = gate();
+  const slow = gate();
+  let locked = false;
+  let attempts = 0;
+  let rejected = 0;
+  // Model the exclusive child.ts command lock, including status and cancellation.
+  async function withAction<T>(
+    task: (signal: AbortSignal) => Promise<T>,
+    connection?: AbortSignal,
+  ) {
+    attempts++;
+    if (locked) {
+      rejected++;
+      throw Error('Bot 动作正忙');
+    }
+    locked = true;
+    try {
+      return await task(connection ?? new AbortController().signal);
+    } finally {
+      locked = false;
+    }
+  }
+  const errors: unknown[] = [];
+  const runtime = attachRunnerPlugins(
+    {
+      bot: mock.bot,
+      describe: (_, slot) => ({ name: 'item', displayName: 'item', count: 1, slot }),
+    },
+    withAction,
+    (_, err) => errors.push(err),
+    {
+      clicks: clicksRunnerPlugin,
+      slow: {
+        dependencies: ['clicks'],
+        setup(ctx) {
+          ctx.on('prepare', async ({ reason }) => {
+            if (reason === 'disable') {
+              entered.finish();
+              await slow.waiting;
+            }
+          });
+        },
+      },
+    },
+    ['clicks', 'slow'],
+    'startup',
+  );
+  const ipc = (msg: Record<string, unknown>) =>
+    process.emit('message' as never, { botId: id, ...msg } as never);
+  const beat = (overrides: Record<string, unknown> = {}) =>
+    ipc({
+      type: 'heartbeat',
+      plugins: ['clicks'],
+      launchId,
+      pluginEpochs: { clicks: 1 },
+      ...overrides,
+    });
+  const send = (input: unknown) =>
+    withAction(async (signal) => runtime.execute('clicks', input, signal));
+  const status = async () => ((await send({ action: 'status' })) as ClickActionResult).status;
+  const freshFile = () =>
+    createFileReconnectStore(join(dir, 'plugins-data', 'clicks', 'reconnect')).load(
+      reconnectStorageKey(id, launchId),
+    );
+  const poll = async (authorized = true) => {
+    const results: unknown[] = [];
+    const db = {
+      query: async (_sql: string, args: unknown[]) => ({
+        rows: args.length === 1 ? [{ id }] : authorized ? [{ config: { reach: 3 } }] : [],
+      }),
+    } as unknown as PluginApi['db'];
+    await checkPendingRecoveries({
+      db,
+      command: async (cmd) => {
+        assert.equal(cmd.type, 'plugin');
+        const result = await send(cmd.input);
+        results.push(result);
+        return { ok: true, result };
+      },
+    });
+    return results;
+  };
+  await delay(10);
+  const close = async () => {
+    slow.finish();
+    try {
+      await runtime.close('shutdown');
+      assert.deepEqual(errors, []);
+    } finally {
+      ipc({ type: 'stop' });
+      if (prevConfig === undefined) delete process.env.BOT_CONFIG;
+      else process.env.BOT_CONFIG = prevConfig;
+      if (prevDir === undefined) delete process.env.DATA_DIR;
+      else process.env.DATA_DIR = prevDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  return {
+    mock,
+    dir,
+    id,
+    runtime,
+    send,
+    status,
+    poll,
+    ipc,
+    beat,
+    freshFile,
+    entered,
+    slow,
+    close,
+    attempts: () => attempts,
+    rejected: () => rejected,
+  };
+}
+
+test('cached first assignment, unlisted update frames and prepare/suspend must never authorize a click', async () => {
+  const f = await runtimeFixture();
+  try {
+    f.beat();
+    await f.send({ action: 'use_interval', interval: 1 });
+    f.mock.raw.emit('physicsTick');
+    await delay(1);
+    assert.equal(f.mock.raw.usingHeldItem, true);
+    f.ipc({ type: 'pause' });
+    // Runner retains the previous list when the first API allocation has no entry for this id.
+    const oldAssignment = ['clicks'];
+    const firstAssignment: Record<string, string[]> = {};
+    f.beat({ plugins: firstAssignment[f.id] ?? oldAssignment });
+    const probeOnly = await f.poll(false);
+    assert.equal(probeOnly.length, 1);
+    assert.ok((probeOnly[0] as { recoveryToken: string }).recoveryToken);
+    await delay(1050);
+    f.mock.raw.emit('physicsTick');
+    assert.deepEqual(f.mock.activates, [false]);
+    assert.ok((await f.status()).recovering);
+    const before = await f.poll();
+    assert.deepEqual(before[1], { ok: true });
+    assert.equal(f.rejected(), 0, 'confirmation must not acquire the action lock twice');
+    f.mock.raw.emit('physicsTick');
+    await delay(1);
+    assert.equal(f.mock.raw.usingHeldItem, true);
+    await f.runtime.prepare();
+    assert.equal(f.mock.raw.usingHeldItem, false);
+    assert.equal(f.mock.raw.listenerCount('physicsTick'), 0);
+    const attempts = f.attempts();
+    await f.runtime.suspend();
+    f.beat({ plugins: undefined });
+    f.beat();
+    await delay(1100);
+    assert.ok(f.freshFile()?.requiresControlApproval);
+    assert.equal(f.attempts(), attempts, 'suspended controllers must not probe');
+    await f.runtime.resume();
+    const emptyProbe = { botId: f.id, recoveryToken: null };
+    assert.deepEqual(await f.poll(), [emptyProbe]);
+    f.beat({ plugins: undefined });
+    assert.deepEqual(await f.poll(), [emptyProbe]);
+    assert.equal((await f.status()).active, false);
+    f.beat();
+    const challenge = (await f.send({ action: 'recovery_probe', botId: f.id })) as {
+      recoveryToken: string;
+    };
+    assert.ok(challenge.recoveryToken);
+    f.beat({ plugins: undefined });
+    f.beat();
+    assert.deepEqual(
+      await f.send({
+        action: 'recovery_confirm',
+        botId: f.id,
+        recoveryToken: challenge.recoveryToken,
+        reach: 3,
+      }),
+      { ok: false },
+    );
+    assert.equal((await f.status()).active, false);
+    assert.deepEqual((await f.poll())[1], { ok: true });
+    f.mock.raw.emit('physicsTick');
+    await delay(1);
+    assert.deepEqual(f.mock.activates, [false, false, false]);
+    await f.runtime.prepare();
+    await f.runtime.suspend();
+    f.ipc({ type: 'stop' });
+    assert.equal(f.freshFile(), null, 'an ordinary stop still clears a prepared update');
+    assert.equal(f.mock.raw.usingHeldItem, false);
+  } finally {
+    await f.close();
+  }
+});
+
+test('revocation during another plugin’s slow teardown and launch/epoch changes synchronously invalidate the old controller', async () => {
+  for (const event of ['disable', 'epoch', 'launch'] as const) {
+    const f = await runtimeFixture();
+    try {
+      f.beat();
+      await f.send({ action: 'attack_interval', interval: 3 });
+      await f.send({ action: 'use_interval', interval: 1 });
+      f.mock.raw.emit('physicsTick');
+      await delay(1);
+      assert.equal(f.mock.raw.usingHeldItem, true);
+      const teardown = f.runtime.update(['clicks']);
+      await f.entered.waiting;
+      f.beat(
+        event === 'disable'
+          ? { plugins: [] }
+          : event === 'epoch'
+            ? { pluginEpochs: { clicks: 2 } }
+            : { launchId: randomUUID() },
+      );
+      assert.equal(f.mock.raw.usingHeldItem, false);
+      assert.equal(f.mock.raw.listenerCount('physicsTick'), 0);
+      assert.equal(f.freshFile(), null);
+      f.beat();
+      f.mock.raw.emit('physicsTick');
+      const result = (await f.send({
+        action: 'attack_interval',
+        interval: 1,
+      })) as ClickActionResult;
+      assert.equal(result.ok, false);
+      assert.equal(result.status.active, false);
+      assert.equal(result.status.hasStoppedPlan, false);
+      assert.equal(result.status.recovering, false);
+      f.slow.finish();
+      await teardown;
+      assert.deepEqual(f.mock.activates, [false]);
+      assert.deepEqual(f.mock.swings, []);
+    } finally {
+      await f.close();
+    }
+  }
+});
+
+test('slow recovery equip holds the command lock and HTTP cancel reports an unconfirmed 409 until a later explicit retry', async () => {
+  const sword = { name: 'diamond_sword' };
+  const f = await runtimeFixture(createMockBot({ heldItem: sword, inventoryItems: [sword] }));
+  const { app, api } = mockApiForRecovery(
+    f.dir,
+    f.id,
+    async (cmd) => {
+      assert.equal(cmd.type, 'plugin');
+      return { ok: true, result: await f.send(cmd.input) };
+    },
+    {} as PluginApi['db'],
+  );
+  const entered = gate();
+  const slow = gate();
+  try {
+    await registerClicksRoutes(api);
+    f.beat();
+    const apply = (await f.send({
+      action: 'preset_apply',
+      preset: {
+        dimension: 'overworld',
+        x: 0,
+        y: 64,
+        z: 0,
+        yaw: 0,
+        pitch: 0,
+        slot: 0,
+        weapon: readPresetWeapon(sword),
+        clicks: { attack: { mode: 'interval', interval: 20 } },
+      },
+    })) as ClickActionResult;
+    assert.equal(apply.ok, true);
+    f.ipc({ type: 'pause' });
+    f.mock.raw.heldItem = null;
+    f.mock.raw.equip = async (item) => {
+      entered.finish();
+      await slow.waiting;
+      f.mock.raw.heldItem = item;
+    };
+    f.beat();
+    const recovery = f.poll();
+    await entered.waiting;
+    const cancel = () =>
+      app.inject({
+        method: 'POST',
+        url: `/api/plugins/clicks/${f.id}/action`,
+        payload: { action: 'cancel' },
+      });
+    const res = await cancel();
+    assert.equal(res.statusCode, 409);
+    assert.match(res.json().message, /未生效/);
+    assert.equal(f.rejected(), 3);
+    assert.ok(f.freshFile());
+    slow.finish();
+    assert.deepEqual((await recovery)[1], { ok: true });
+    assert.equal((await f.status()).active, true);
+    assert.equal((await cancel()).statusCode, 200);
+    assert.equal((await f.status()).active, false);
+    assert.equal(f.freshFile(), null);
+  } finally {
+    slow.finish();
+    await app.close();
+    await f.close();
+  }
+});
+
+test('API sweep is single-flight and stops on prepare, disable and Fastify close, discarding stale database results', async (t) => {
+  const id = randomUUID();
+  const dir = mkdtempSync(join(tmpdir(), 'clicks-api-lifecycle-'));
+  const slow = gate();
+  let queries = 0;
+  let probes = 0;
+  let confirmed = 0;
+  const db = {
+    query: async (_sql: string, params: unknown[]) => {
+      queries++;
+      if (params.length === 1) return { rows: [{ id }] };
+      if (queries === 2) await slow.waiting;
+      return { rows: [{ config: { reach: 3 } }] };
+    },
+  } as unknown as PluginApi['db'];
+  const { app, api, lifecycle } = mockApiForRecovery(
+    dir,
+    id,
+    async (cmd) => {
+      assert.equal(cmd.type, 'plugin');
+      if (recoveryCommandSchema.parse(cmd.input).action === 'recovery_probe') {
+        probes++;
+        return { botId: id, recoveryToken: randomUUID() };
+      }
+      confirmed++;
+      return { ok: true };
+    },
+    db,
+  );
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const flush = () => delay(1);
+  try {
+    await registerClicksRoutes(api);
+    await app.ready();
+    const emit = (event: 'resume' | 'prepare' | 'disable') =>
+      lifecycle.emit(
+        event,
+        event === 'resume' ? 'startup' : event === 'prepare' ? 'update' : 'disable',
+        Date.now() + 1000,
+      );
+    await emit('resume');
+    await flush();
+    assert.equal(queries, 2);
+    t.mock.timers.tick(9000);
+    await flush();
+    assert.equal(probes, 1);
+    await emit('prepare');
+    slow.finish();
+    await flush();
+    assert.equal(confirmed, 0);
+    await emit('resume');
+    await flush();
+    assert.equal(confirmed, 1);
+    await emit('disable');
+    t.mock.timers.tick(6000);
+    await flush();
+    assert.equal(probes, 2);
+    await emit('resume');
+    await flush();
+    assert.equal(confirmed, 2);
+    await app.close();
+    t.mock.timers.tick(6000);
+    await flush();
+    assert.equal(probes, 3);
+  } finally {
+    slow.finish();
+    t.mock.timers.reset();
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a missed first setup cannot turn an older disk-only record into a trusted reconnect', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'clicks-cold-identity-'));
+  const key = randomUUID();
+  const seed = {
+    dimension: 'overworld',
+    x: 0,
+    y: 64,
+    z: 0,
+    yaw: 0,
+    pitch: 0,
+    clicks: { attack: { mode: 'interval' as const, interval: 1 } },
+    savedAt: new Date().toISOString(),
+  };
+  const first = createFileReconnectStore(dir);
+  const second = createFileReconnectStore(dir);
+  const signal = new AbortController().signal;
+  const mock = createMockBot();
+  const controller = () =>
+    new ClickController({
+      bot: mock.bot,
+      signal,
+      runAction: async (task) => task(signal),
+      requireRecoveryApproval: true,
+      reconnectKey: key,
+      reconnectStore: second,
+      reconnectDelayMs: 0,
+      fallbackTickMs: 0,
+      leaseProbeMs: 0,
+    });
+  const cold = controller();
+  try {
+    first.save(key, seed);
+    assert.ok(second.load(key));
+    assert.equal(second.hasLocalSnapshot?.(key), false);
+    await cold.scheduleReconnectRecovery('reconnect');
+    cold.handleControlReconnected();
+    assert.equal(cold.getRecoveryToken(), null);
+    assert.equal(cold.status().hasStoppedPlan, true);
+    assert.equal(second.load(key), null);
+    assert.equal((await cold.resumeStopped()).ok, true);
+    mock.raw.emit('end', 'socketClosed');
+    cold.dispose();
+    assert.equal(second.hasLocalSnapshot?.(key), true);
+    const next = controller();
+    try {
+      await next.scheduleReconnectRecovery('reconnect');
+      assert.equal(await authorizeRecovery(next), true);
+      await next.stepTickForTest();
+      assert.equal(mock.swings.length, 1);
+    } finally {
+      next.dispose();
+    }
+  } finally {
+    cold.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a second loss after recovery has already changed the held item or view requires manual review', async () => {
+  for (const phase of ['equip', 'look']) {
+    const sword = { name: 'diamond_sword' };
+    const mock = createMockBot({ heldItem: sword, inventoryItems: [sword] });
+    const { controller: c, store } = recoveryFixture(undefined, mock);
+    const slow = gate();
+    const entered = gate();
+    try {
+      assert.equal(
+        (
+          await c.applyPreset({
+            dimension: 'overworld',
+            x: 0,
+            y: 64,
+            z: 0,
+            yaw: 0.5,
+            pitch: 0,
+            slot: 1,
+            weapon: readPresetWeapon(sword),
+            clicks: { attack: { mode: 'interval', interval: 2 } },
+          })
+        ).ok,
+        true,
+      );
+      c.handleControlDisconnected();
+      if (phase === 'equip') {
+        mock.raw.heldItem = null;
+        mock.raw.equip = async (item) => {
+          mock.raw.heldItem = item;
+          entered.finish();
+          await slow.waiting;
+        };
+      } else {
+        mock.raw.entity.yaw = 1.6;
+        mock.raw.look = async (yaw) => {
+          mock.raw.entity.yaw = yaw;
+          entered.finish();
+          await slow.waiting;
+        };
+      }
+      const confirmation = authorizeRecovery(c);
+      await entered.waiting;
+      c.handleControlDisconnected();
+      c.handleControlReconnected();
+      assert.equal(c.getRecoveryToken(), null);
+      assert.equal(c.status().stoppedPlan?.yaw, 0.5);
+      assert.match(c.status().reason, /手动续上/);
+      assert.equal(store.load('shared-key'), null);
+      slow.finish();
+      assert.equal(await confirmation, false);
+      assert.equal(c.status().recovering, false);
+      assert.equal(c.isActive(), false);
+    } finally {
+      slow.finish();
+      c.dispose();
+    }
+  }
+});
+
+test('legacy stages cannot replay a note or assume that a monster had already been located', async () => {
+  for (const target of ['armorstand', 'monster'] as const) {
+    const { controller: c, store, mock } = recoveryFixture();
+    store.save('shared-key', {
+      dimension: 'overworld',
+      x: 0,
+      y: 64,
+      z: 0,
+      yaw: 0,
+      pitch: 0,
+      clicks: { attack: { mode: 'interval', interval: 1, target } },
+      savedAt: new Date().toISOString(),
+    });
+    try {
+      await c.scheduleReconnectRecovery();
+      if (target === 'armorstand') assert.equal(c.status().attack?.noteTriggered, true);
+      else assert.equal(c.status().attack?.located, false);
+      await c.stepTickForTest();
+      assert.deepEqual(mock.swings, []);
+      assert.deepEqual(mock.packets, []);
+    } finally {
+      c.dispose();
+    }
+  }
+});
+
+test('busy feedback from confirmation and the lease probe share one retry budget per probe interval', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: 1000 });
+  const mock = createMockBot();
+  const signal = new AbortController().signal;
+  const c = new ClickController({
+    bot: mock.bot,
+    signal,
+    leaseProbeMs: 1000,
+    reconnectMaxRetries: 1,
+    runAction: async () => {
+      throw new Error('Bot 动作正忙');
+    },
+    fallbackTickMs: 0,
+  });
+  mock.raw.look = async () => {
+    throw new Error('背包正在操作');
+  };
+  try {
+    c.start('attack', 'interval', 1);
+    c.handleControlDisconnected();
+    c.handleControlReconnected();
+    t.mock.timers.tick(1000);
+    await Promise.resolve();
+    assert.equal(await authorizeRecovery(c), false);
+    assert.equal(c.status().recovering, true);
+    c.handleControlReconnected();
+    t.mock.timers.tick(1000);
+    await Promise.resolve();
+    assert.equal(c.status().recovering, false);
+    assert.ok(c.status().hasStoppedPlan);
+  } finally {
+    c.dispose();
+  }
+});
+
+test('a superseded probe or authorization expiring during an awaited turn cannot commit a recovery', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const { controller: c, mock, store } = recoveryFixture();
+  const signal = new AbortController().signal;
+  const slow = gate();
+  try {
+    c.start('attack', 'interval', 1);
+    c.handleControlDisconnected();
+    c.handleControlReconnected();
+    const old = c.getRecoveryToken();
+    const fresh = c.getRecoveryToken();
+    assert.ok(old && fresh && old !== fresh);
+    assert.equal(await c.confirmRecovery(old, signal), false);
+    mock.raw.look = async () => slow.waiting;
+    const applying = c.confirmRecovery(fresh, signal);
+    t.mock.timers.setTime(6000);
+    c.handleControlReconnected();
+    slow.finish();
+    assert.equal(await applying, false);
+    assert.equal(c.status().hasStoppedPlan, true);
+    assert.equal(c.status().recovering, false);
+    assert.match(c.status().reason, /授权已过期/);
+    assert.equal(store.load('shared-key'), null);
+    assert.deepEqual(mock.swings, []);
+  } finally {
+    slow.finish();
+    c.dispose();
+  }
+});
+
+test('failed probes, wrong Bot challenges and an unavailable authorization database all fail closed', async () => {
+  for (const mode of ['failed', 'wrongBot', 'malformed', 'db']) {
+    const id = randomUUID();
+    const calls: string[] = [];
+    let queries = 0;
+    const db = {
+      query: async () => {
+        if (++queries === 1) return { rows: [{ id }] };
+        throw new Error('no fresh permission data');
+      },
+    } as unknown as PluginApi['db'];
+    await checkPendingRecoveries({
+      db,
+      command: async (cmd) => {
+        assert.equal(cmd.type, 'plugin');
+        calls.push(recoveryCommandSchema.parse(cmd.input).action);
+        return {
+          ok: mode !== 'failed',
+          result: {
+            botId: mode === 'wrongBot' ? randomUUID() : id,
+            recoveryToken: mode === 'malformed' ? 'invalid' : randomUUID(),
+          },
+        };
+      },
+    });
+    assert.deepEqual(calls, ['recovery_probe']);
+    assert.equal(queries, mode === 'db' ? 2 : 1);
   }
 });

@@ -26,6 +26,7 @@ export type ReconnectRecoveryPlan = PresetView & {
   presetGuarded?: boolean;
   launchId?: string;
   pluginEpoch?: number;
+  requiresControlApproval?: boolean;
   savedAt: string;
 };
 
@@ -33,13 +34,22 @@ export type ReconnectStore = {
   load(key: string): ReconnectRecoveryPlan | null;
   save(key: string, plan: ReconnectRecoveryPlan): void;
   clear(key: string): void;
+  /** 只有本进程实际写入过的快照可作为无 launchId 时的重连交接证据。 */
+  hasLocalSnapshot?(key: string): boolean;
   pruneOtherLaunches?(botId: string, keepLaunchId?: string): void;
 };
 
 const origin = { fromPreset: z.boolean().optional(), usesWeapon: z.boolean().optional() };
 const savedClicksSchema = z
   .object({
-    attack: presetRepeatedClicksSchema.shape.attack.unwrap().extend(origin).optional(),
+    attack: presetRepeatedClicksSchema.shape.attack
+      .unwrap()
+      .extend({
+        ...origin,
+        noteTriggered: z.boolean().optional(),
+        located: z.boolean().optional(),
+      })
+      .optional(),
     use: presetRepeatedClicksSchema.shape.use.unwrap().extend(origin).optional(),
   })
   .refine((clicks) => Boolean(clicks.attack || clicks.use));
@@ -60,6 +70,7 @@ const reconnectRecoveryPlanSchema = z
     presetGuarded: z.boolean().optional(),
     launchId: z.string().min(1).optional(),
     pluginEpoch: z.number().int().min(1).optional(),
+    requiresControlApproval: z.boolean().optional(),
     savedAt: z.string().min(1),
   })
   .refine(
@@ -82,6 +93,7 @@ export function reconnectStorageKey(botId: string, launchId?: string): string {
 export function createMemoryReconnectStore(): ReconnectStore {
   const map = new Map<string, ReconnectRecoveryPlan>();
   return {
+    hasLocalSnapshot: (key) => map.has(sanitizeKey(key)),
     load(key) {
       const plan = map.get(sanitizeKey(key));
       return plan ? structuredClone(plan) : null;
@@ -110,6 +122,7 @@ export function createFileReconnectStore(dir: string): ReconnectStore {
   const fileFor = (key: string) => resolve(dir, `${sanitizeKey(key)}.json`);
 
   return {
+    hasLocalSnapshot: (key) => memory.has(sanitizeKey(key)),
     load(key) {
       const safe = sanitizeKey(key);
       const path = fileFor(safe);
@@ -127,7 +140,7 @@ export function createFileReconnectStore(dir: string): ReconnectStore {
           rmSync(path, { force: true });
           return null;
         }
-        memory.set(safe, parsed.data);
+        // 磁盘旧档不能因为读取一次就变成本进程写入的快照。
         return structuredClone(parsed.data);
       } catch {
         try {

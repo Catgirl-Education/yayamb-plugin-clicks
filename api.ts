@@ -9,6 +9,8 @@ import {
   clickPresetDataSchema,
   normalizePlatformConfig,
   presetNameSchema,
+  recoveryChallengeSchema,
+  type RecoveryCommand,
   type ClickActionRequest,
   type ClickActionResult,
   type ClickPresetData,
@@ -119,6 +121,93 @@ export async function migrateClicksTables(db: PluginApi['db']) {
   `);
 }
 
+// API 冷启动时 Runner 的首轮列表可能仍是缓存。先发现待恢复的 Bot，拿到
+// 子进程本次挑战后再读一次数据库，外部 status / action 不承载此协议。
+const authorizedBotsSql = `
+  FROM bots b JOIN users u ON u.id = b.owner_id
+  JOIN plugin_settings s ON s.plugin_id = $1
+  WHERE b.desired_online AND s.enabled AND NOT u.disabled
+    AND (b.modules->'plugins') @> jsonb_build_array($1::text)
+    AND (s.access_mode = 'all'
+      OR (s.access_mode = 'admin_only' AND u.is_admin)
+      OR (s.access_mode = 'bot_allowlist' AND s.allowed_bot_ids @> jsonb_build_array(b.id::text)))`;
+
+export async function checkPendingRecoveries(
+  api: Pick<PluginApi, 'db' | 'command'>,
+  current: () => boolean = () => true,
+): Promise<void> {
+  const command = (input: RecoveryCommand) =>
+    api.command({ type: 'plugin', id: input.botId, plugin: manifest.id, run: randomUUID(), input });
+
+  const bots = await api.db.query<{ id: string }>(`SELECT b.id ${authorizedBotsSql}`, [
+    manifest.id,
+  ]);
+  const queue = bots.rows.values();
+  async function worker() {
+    for (const { id } of queue) {
+      if (!current()) return;
+      try {
+        const raw = await command({ action: 'recovery_probe', botId: id });
+        if (!current()) return;
+        if (raw && typeof raw === 'object' && 'ok' in raw && raw.ok !== true) continue;
+        const challenge = recoveryChallengeSchema.safeParse(
+          raw && typeof raw === 'object' && 'result' in raw ? raw.result : raw,
+        );
+        if (!challenge.success || challenge.data.botId !== id || !challenge.data.recoveryToken)
+          continue;
+        const auth = await api.db.query<{ config: unknown }>(
+          `SELECT s.config ${authorizedBotsSql} AND b.id = $2`,
+          [manifest.id, id],
+        );
+        if (!current()) return;
+        if (!auth.rows[0]) continue;
+        await command({
+          action: 'recovery_confirm',
+          botId: id,
+          recoveryToken: challenge.data.recoveryToken,
+          reach: normalizePlatformConfig(auth.rows[0].config).reach,
+        });
+      } catch {
+        // Bot 正忙、离线或数据库不可用，下一轮必须重新取挑战及授权，不能重放确认。
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, bots.rows.length) }, worker));
+}
+
+function watchPendingRecoveries(api: PluginApi) {
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let generation = 0;
+  const stop = () => {
+    generation++;
+    clearInterval(timer);
+    timer = undefined;
+  };
+  api.on('prepare', stop);
+  api.on('suspend', stop);
+  api.on('disable', stop);
+  api.app.addHook('onClose', async () => stop());
+  api.on('resume', () => {
+    if (timer) return;
+    const active = generation;
+    let running = false;
+    const poll = async () => {
+      if (running || active !== generation) return;
+      running = true;
+      try {
+        await checkPendingRecoveries(api, () => active === generation);
+      } catch {
+        // 数据库未就绪时保持暂停。
+      } finally {
+        running = false;
+      }
+    };
+    timer = setInterval(() => void poll(), 3000);
+    timer.unref?.();
+    void poll();
+  });
+}
+
 const lastKnownStatus = new Map<string, ClickStatusSnapshot>();
 
 function createClicksService(api: PluginApi): ClicksApiService {
@@ -177,7 +266,7 @@ function createClicksService(api: PluginApi): ClicksApiService {
           busy: true,
           status: lastKnownStatus.get(botId) ?? null,
           config,
-          message: 'Bot 正在执行其他任务（左右键操作已自动让路）',
+          message: 'Bot 正在执行其他任务，当前显示上次读取的状态，尚未确认是否已暂停',
         };
       }
       if (OFFLINE_RE.test(message)) {
@@ -198,6 +287,7 @@ function createClicksService(api: PluginApi): ClicksApiService {
     botId: string,
     request: ClickActionRequest,
   ): Promise<ClickActionResult> {
+    request = clickActionRequestSchema.parse(request);
     const isStopLike =
       request.action === 'pause' ||
       request.action === 'cancel' ||
@@ -210,7 +300,7 @@ function createClicksService(api: PluginApi): ClicksApiService {
       const message = err instanceof Error ? err.message : String(err);
       if (isStopLike && BUSY_RE.test(message)) {
         throw fail(
-          'Bot 正在执行其他任务（左右键已自动让路暂停），请待当前任务完成后再暂停或取消',
+          'Bot 正在执行其他任务，暂停或取消指令未生效，操作可能仍在继续，请稍后重试并核对状态',
           409,
           'CONFLICT',
         );
@@ -406,6 +496,7 @@ function createClicksService(api: PluginApi): ClicksApiService {
 export async function registerClicksRoutes(api: PluginApi) {
   const service = createClicksService(api);
   api.provideService(service);
+  watchPendingRecoveries(api);
   api.on?.('disable', () => {
     lastKnownStatus.clear();
     const reconnectDir = resolve(api.dataDir, 'reconnect');
