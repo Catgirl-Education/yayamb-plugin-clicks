@@ -18,7 +18,15 @@ import {
   type RunnerClickCommand,
   type SavedClickPlanSummary,
 } from './model.js';
-import { getEyePosition, targetAtCrosshair, type ClickEntity, type ClickTarget } from './target.js';
+import {
+  getEntityScale,
+  getEyeHeight,
+  getEyePosition,
+  targetAtCrosshair,
+  type ClickEntity,
+  type ClickTarget,
+  type Vec3Like,
+} from './target.js';
 import {
   isPresetWeapon,
   matchesPresetWeapon,
@@ -2024,8 +2032,8 @@ export class ClickController {
       if (candidates.length > 0) action.noteTriggered = false;
 
       for (const entity of candidates) {
-        const aim = entity.position.offset(0, entity.height / 2, 0);
-        await this.bot.lookAt(aim as never, true);
+        const aim = entity.position.offset(0, (entity.height * getEntityScale(entity)) / 2, 0);
+        await this.lookAtFromEye(aim);
         if (!this.canAutoInteract(action, actionSignal)) return;
         if (this.bot.entities[entity.id] === entity && this.armorStandInReach(entity)) {
           this.bot.attack(entity);
@@ -2061,7 +2069,8 @@ export class ClickController {
         return;
       }
 
-      await this.bot.lookAt(entity.position.offset(0, entity.height / 2, 0) as never, true);
+      const aim = entity.position.offset(0, (entity.height * getEntityScale(entity)) / 2, 0);
+      await this.lookAtFromEye(aim);
       if (this.actions.attack !== action) return;
       if (!this.canAutoInteract(action, actionSignal)) {
         if (this.actions.attack !== action) return;
@@ -2115,7 +2124,7 @@ export class ClickController {
       );
 
     for (const candidate of visible) {
-      await this.bot.lookAt(candidate.aim as never, true);
+      await this.lookAtFromEye(candidate.aim);
       if (!this.canAutoInteract(action, actionSignal)) return;
       // 转头期间如果新刷出盔甲架，交给下一 tick 优先攻击，不右键音符盒。
       if (
@@ -2168,11 +2177,25 @@ export class ClickController {
       return false;
     }
     const eye = getEyePosition(this.bot);
-    const half = entity.width / 2;
+    const targetScale = getEntityScale(entity);
+    const half = (entity.width * targetScale) / 2;
+    const height = entity.height * targetScale;
     const dx = Math.max(Math.abs(eye.x - entity.position.x) - half, 0);
-    const dy = Math.max(entity.position.y - eye.y, eye.y - entity.position.y - entity.height, 0);
+    const dy = Math.max(entity.position.y - eye.y, eye.y - entity.position.y - height, 0);
     const dz = Math.max(Math.abs(eye.z - entity.position.z) - half, 0);
     return Math.hypot(dx, dy, dz) <= this.reach;
+  }
+
+  /**
+   * 通过补偿 Mineflayer 默认 eyeHeight 与真实眼高（含 generic.scale/姿态）的差值，
+   * 让 bot.lookAt 按真实视线起点精准对准目标点，同时保留对 bot.lookAt 钩子的兼容。
+   */
+  private async lookAtFromEye(aim: Vec3Like): Promise<void> {
+    const rawEye = (this.bot.entity as ClickEntity | undefined)?.eyeHeight;
+    const mfEye = typeof rawEye === 'number' && Number.isFinite(rawEye) ? rawEye : 1.62;
+    const realEye = getEyeHeight(this.bot);
+    const adjusted = Math.abs(mfEye - realEye) > 1e-6 ? aim.offset(0, mfEye - realEye, 0) : aim;
+    await this.bot.lookAt(adjusted as never, true);
   }
 
   private blockNameAt(target: Extract<ClickTarget, { kind: 'block' }>): string {

@@ -15,10 +15,23 @@ export interface Vec3Like {
   equals(other: Vec3Like): boolean;
 }
 
+export type EntityAttributeModifier = {
+  amount?: number;
+  operation?: number;
+};
+
+export type EntityAttributeEntry = {
+  value?: number;
+  modifiers?: EntityAttributeModifier[];
+};
+
 export type ClickEntity = NonNullable<Bot['entities'][number]> & {
   position: Vec3Like;
   eyeHeight?: number;
   isValid?: boolean;
+  metadata?: Array<unknown> | Record<number, unknown>;
+  attributes?: Record<string, EntityAttributeEntry | undefined>;
+  crouching?: boolean;
 };
 
 export type ClickTarget =
@@ -36,13 +49,186 @@ const IGNORED_ENTITY_NAMES = new Set([
   'ender_pearl',
 ]);
 
-export function getEyePosition(bot: Bot): Vec3Like {
-  const entity = bot.entity as ClickEntity;
-  const eyeHeight =
+const STANDING_HEIGHT = 1.8;
+const CROUCHING_HEIGHT = 1.5;
+const SWIMMING_HEIGHT = 0.6;
+const PLAYER_HALF_WIDTH = 0.3;
+
+const STANDING_EYE_HEIGHT = 1.62;
+const CROUCHING_EYE_HEIGHT = 1.27;
+const SWIMMING_EYE_HEIGHT = 0.4;
+const SLEEPING_EYE_HEIGHT = 0.2;
+
+const MIN_ENTITY_SCALE = 0.0625;
+const MAX_ENTITY_SCALE = 16;
+
+const SCALE_ATTRIBUTE_KEYS = [
+  'generic.scale',
+  'minecraft:scale',
+  'minecraft:generic.scale',
+  'scale',
+];
+
+/**
+ * 按 MC 1.20.5+ LivingEntity.getScale() / AttributeInstance.calculateValue() 计算实体缩放倍率。
+ * Mineflayer 会把 entity_update_attributes 存入 entity.attributes，但不会据此缩放 eyeHeight/height/width。
+ */
+export function getEntityScale(entity: ClickEntity | undefined): number {
+  const attrs = entity?.attributes;
+  if (!attrs || typeof attrs !== 'object') return 1;
+  let entry: EntityAttributeEntry | undefined;
+  for (const key of SCALE_ATTRIBUTE_KEYS) {
+    if (attrs[key]) {
+      entry = attrs[key];
+      break;
+    }
+  }
+  if (!entry || typeof entry.value !== 'number' || !Number.isFinite(entry.value)) return 1;
+
+  let base = entry.value;
+  const modifiers = Array.isArray(entry.modifiers) ? entry.modifiers : [];
+  for (const mod of modifiers) {
+    if (mod && mod.operation === 0 && typeof mod.amount === 'number' && Number.isFinite(mod.amount)) {
+      base += mod.amount;
+    }
+  }
+  let op1Sum = 0;
+  for (const mod of modifiers) {
+    if (mod && mod.operation === 1 && typeof mod.amount === 'number' && Number.isFinite(mod.amount)) {
+      op1Sum += mod.amount;
+    }
+  }
+  let result = base * (1 + op1Sum);
+  for (const mod of modifiers) {
+    if (mod && mod.operation === 2 && typeof mod.amount === 'number' && Number.isFinite(mod.amount)) {
+      result *= 1 + mod.amount;
+    }
+  }
+  if (!Number.isFinite(result)) return 1;
+  return Math.max(MIN_ENTITY_SCALE, Math.min(MAX_ENTITY_SCALE, result));
+}
+
+type BlockWithShapes = {
+  shapes?: Array<[number, number, number, number, number, number]>;
+};
+
+/**
+ * 检查玩家在指定高度下是否与头顶方块碰撞（对应 MC 1.14+ Player.canPlayerFitWithinBlocksAndEntitiesWhen）。
+ * 仅检测高于脚底 0.5 格以上的方块碰撞盒，避免把脚下炼药锅内壁或台阶误判成头顶障碍。
+ */
+function hasOverheadCollision(bot: Bot, pos: Vec3Like, height: number, scale = 1): boolean {
+  if (typeof bot.blockAt !== 'function') return false;
+  const eps = 1e-4;
+  const halfWidth = PLAYER_HALF_WIDTH * scale;
+  const minX = pos.x - halfWidth + eps;
+  const maxX = pos.x + halfWidth - eps;
+  const minY = pos.y + Math.min(0.5 * scale, height * 0.5);
+  const maxY = pos.y + height - eps;
+  const minZ = pos.z - halfWidth + eps;
+  const maxZ = pos.z + halfWidth - eps;
+  if (maxY <= minY) return false;
+
+  const bx0 = Math.floor(minX);
+  const bx1 = Math.floor(maxX);
+  const by0 = Math.floor(minY);
+  const by1 = Math.floor(maxY);
+  const bz0 = Math.floor(minZ);
+  const bz1 = Math.floor(maxZ);
+  const probe = pos.clone();
+
+  for (let bx = bx0; bx <= bx1; bx++) {
+    for (let by = by0; by <= by1; by++) {
+      for (let bz = bz0; bz <= bz1; bz++) {
+        probe.set(bx, by, bz);
+        let block: BlockWithShapes | null | undefined;
+        try {
+          block = bot.blockAt(probe as never) as unknown as BlockWithShapes | null;
+        } catch {
+          block = null;
+        }
+        const shapes = block?.shapes;
+        if (!Array.isArray(shapes) || shapes.length === 0) continue;
+        for (const box of shapes) {
+          if (!Array.isArray(box) || box.length < 6) continue;
+          const bMinX = bx + box[0];
+          const bMinY = by + box[1];
+          const bMinZ = bz + box[2];
+          const bMaxX = bx + box[3];
+          const bMaxY = by + box[4];
+          const bMaxZ = bz + box[5];
+          if (
+            bMaxX > minX &&
+            bMinX < maxX &&
+            bMaxY > minY &&
+            bMinY < maxY &&
+            bMaxZ > minZ &&
+            bMinZ < maxZ
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * 计算 Bot 在 MC 1.21.11 下的真实眼高（含姿态、潜行、头顶净空与 generic.scale 身高缩放）。
+ */
+export function getEyeHeight(bot: Bot): number {
+  const entity = bot.entity as ClickEntity | undefined;
+  if (!entity) return STANDING_EYE_HEIGHT;
+
+  const scale = getEntityScale(entity);
+  const meta =
+    entity.metadata && typeof entity.metadata === 'object'
+      ? (entity.metadata as Record<number, unknown>)
+      : undefined;
+  const rawPose = meta ? meta[6] : undefined;
+  const pose = typeof rawPose === 'number' ? rawPose : undefined;
+  if (pose === 5 || rawPose === 'crouching') return CROUCHING_EYE_HEIGHT * scale;
+  if (
+    pose === 3 ||
+    pose === 1 ||
+    pose === 4 ||
+    rawPose === 'swimming' ||
+    rawPose === 'fall_flying' ||
+    rawPose === 'spin_attack'
+  ) {
+    return SWIMMING_EYE_HEIGHT * scale;
+  }
+  if (pose === 2 || rawPose === 'sleeping') return SLEEPING_EYE_HEIGHT * scale;
+
+  const flags = meta && typeof meta[0] === 'number' ? meta[0] : undefined;
+  if (flags !== undefined) {
+    if ((flags & 0x10) !== 0 || (flags & 0x80) !== 0) return SWIMMING_EYE_HEIGHT * scale;
+    if ((flags & 0x02) !== 0) return CROUCHING_EYE_HEIGHT * scale;
+  }
+
+  if (bot.getControlState?.('sneak') || entity.crouching) {
+    return CROUCHING_EYE_HEIGHT * scale;
+  }
+
+  if (entity.position && hasOverheadCollision(bot, entity.position, STANDING_HEIGHT * scale, scale)) {
+    if (!hasOverheadCollision(bot, entity.position, CROUCHING_HEIGHT * scale, scale)) {
+      return CROUCHING_EYE_HEIGHT * scale;
+    }
+    if (!hasOverheadCollision(bot, entity.position, SWIMMING_HEIGHT * scale, scale)) {
+      return SWIMMING_EYE_HEIGHT * scale;
+    }
+  }
+
+  const baseEye =
     typeof entity.eyeHeight === 'number' && Number.isFinite(entity.eyeHeight)
       ? entity.eyeHeight
-      : 1.62;
-  return entity.position.offset(0, eyeHeight, 0);
+      : STANDING_EYE_HEIGHT;
+  return baseEye * scale;
+}
+
+export function getEyePosition(bot: Bot): Vec3Like {
+  const entity = bot.entity as ClickEntity;
+  return entity.position.offset(0, getEyeHeight(bot), 0);
 }
 
 /**
@@ -120,9 +306,10 @@ export function targetAtCrosshair(
       continue;
     }
 
-    const halfWidth = entity.width / 2;
+    const targetScale = getEntityScale(entity);
+    const halfWidth = (entity.width * targetScale) / 2;
     const min = entity.position.offset(-halfWidth, 0, -halfWidth);
-    const max = entity.position.offset(halfWidth, entity.height, halfWidth);
+    const max = entity.position.offset(halfWidth, entity.height * targetScale, halfWidth);
     let near = 0;
     let far = reach;
 

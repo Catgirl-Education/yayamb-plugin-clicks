@@ -29,7 +29,7 @@ import {
   createMemoryReconnectStore,
   reconnectStorageKey,
 } from './reconnect.js';
-import { targetAtCrosshair, type Vec3Like } from './target.js';
+import { getEntityScale, getEyeHeight, targetAtCrosshair, type Vec3Like } from './target.js';
 import { matchesPresetWeapon, readPresetWeapon, type InventoryItemLike } from './weapon.js';
 
 class TestVec3 implements Vec3Like {
@@ -3999,4 +3999,80 @@ test('armor stand reconnect/resume guards and disconnect-during-lookAt preserve 
   assert.equal(ctrlSlot.status().use, null);
   assert.equal(mockSlot.raw.quickBarSlot, 4, 'remaining manual side should switch to plan.slot');
   ctrlSlot.dispose();
+});
+
+test('getEyeHeight & targetAtCrosshair respect generic.scale, pose metadata, and scaled lookAt aim', async () => {
+  const mock = createMockBot({ position: new TestVec3(0.5, 64, 0.5) });
+  const ent = mock.raw.entity as unknown as Record<string, unknown>;
+
+  assert.equal(getEyeHeight(mock.bot), 1.62);
+
+  // 0.75 & 0.8 scale attributes
+  ent.attributes = { 'generic.scale': { value: 0.75, modifiers: [] } };
+  assert.ok(Math.abs(getEntityScale(ent as never) - 0.75) < 1e-9);
+  assert.ok(Math.abs(getEyeHeight(mock.bot) - 1.215) < 1e-9);
+
+  ent.attributes = { 'generic.scale': { value: 0.8, modifiers: [] } };
+  assert.ok(Math.abs(getEyeHeight(mock.bot) - 1.296) < 1e-9);
+
+  // Modifier + crouch pose (MC 1.21.11 pose 5)
+  ent.attributes = {
+    'minecraft:scale': { value: 1, modifiers: [{ operation: 1, amount: -0.25 }] },
+  };
+  ent.metadata = { 6: 5 };
+  assert.ok(Math.abs(getEyeHeight(mock.bot) - 1.27 * 0.75) < 1e-9);
+
+  // Target entity hitbox respects scale
+  ent.attributes = { 'generic.scale': { value: 1, modifiers: [] } };
+  ent.metadata = [];
+  mock.raw.entity.yaw = 0; // North (-Z)
+  mock.raw.entity.pitch = 0; // horizontal at y = 65.62
+  mock.raw.entities[50] = {
+    id: 50,
+    name: 'player',
+    type: 'player',
+    position: new TestVec3(0.5, 64, -1.5),
+    yaw: 0,
+    pitch: 0,
+    width: 0.6,
+    height: 1.8, // scaled 0.75 -> top 65.35 (miss), unscaled -> top 65.80 (hit)
+    isValid: true,
+  };
+  (mock.raw.entities[50] as unknown as Record<string, unknown>).attributes = {
+    'generic.scale': { value: 0.75, modifiers: [] },
+  };
+  assert.equal(targetAtCrosshair(mock.bot, 4.5).kind, 'miss');
+  (mock.raw.entities[50] as unknown as Record<string, unknown>).attributes = {
+    'generic.scale': { value: 1, modifiers: [] },
+  };
+  assert.equal(targetAtCrosshair(mock.bot, 4.5).kind, 'entity');
+
+  // Armor stand mode with bot scale = 0.75 still aims accurately at a note_block after lookAtFromEye compensation
+  const noteMock = createMockBot({
+    position: new TestVec3(0.5, 64, 0.5),
+    blocks: new Map([['0,64,-1', { name: 'note_block' }]]),
+  });
+  (noteMock.raw.entity as unknown as Record<string, unknown>).attributes = {
+    'generic.scale': { value: 0.75, modifiers: [] },
+  };
+  const ac = new AbortController();
+  const ctrl = new ClickController({
+    bot: noteMock.bot,
+    signal: ac.signal,
+    runAction: (task) => task(ac.signal),
+    fallbackTickMs: 0,
+    leaseProbeMs: 0,
+  });
+  const startRes = await ctrl.handle({ action: 'attack_armorstand', interval: 1 });
+  assert.equal(startRes.ok, true);
+  await ctrl.stepTickForTest();
+  const blockPlace = noteMock.packets.find((p) => p.name === 'block_place');
+  assert.ok(blockPlace, 'scaled bot at 0.75 should still aim and right-click visible note_block');
+  // Eye is at y = 64 + 1.215 = 65.215 aiming at note_block center (0.5, 64.5, -0.5) -> dy = -0.715, dz = -1
+  const expectedPitch = Math.atan2(64.5 - (64 + 1.215), 1);
+  assert.ok(
+    Math.abs(noteMock.raw.entity.pitch - expectedPitch) < 1e-4,
+    `expected scaled pitch ${expectedPitch}, got ${noteMock.raw.entity.pitch}`,
+  );
+  ctrl.dispose();
 });
