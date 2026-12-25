@@ -18,10 +18,10 @@ export function isPresetWeapon(value: unknown): value is PresetWeapon {
   const weapon = value as Partial<PresetWeapon> | null;
   return Boolean(
     weapon &&
-      isSwordName(weapon.name) &&
-      typeof weapon.fingerprint === 'string' &&
-      /^[a-f0-9]{64}$/.test(weapon.fingerprint) &&
-      (weapon.displayName === undefined || typeof weapon.displayName === 'string'),
+    isSwordName(weapon.name) &&
+    typeof weapon.fingerprint === 'string' &&
+    /^[a-f0-9]{64}$/.test(weapon.fingerprint) &&
+    (weapon.displayName === undefined || typeof weapon.displayName === 'string'),
   );
 }
 

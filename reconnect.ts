@@ -27,6 +27,8 @@ export type ReconnectRecoveryPlan = {
   launchId?: string;
   pluginEpoch?: number;
   requiresControlApproval?: boolean;
+  /** 首包校验回调只存在于交还它的进程，失去回调不得自动续点。 */
+  requiresManualReview?: boolean;
   savedAt: string;
 };
 
@@ -70,6 +72,7 @@ const reconnectRecoveryPlanSchema = z
     launchId: z.string().min(1).optional(),
     pluginEpoch: z.number().int().min(1).optional(),
     requiresControlApproval: z.boolean().optional(),
+    requiresManualReview: z.boolean().optional(),
     savedAt: z.string().min(1),
   })
   .refine(

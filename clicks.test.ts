@@ -5780,6 +5780,7 @@ test('v1.1.4 retains v1.1.3 authorization epoch fields for possess handoff and a
       targetBlock: { x: 0, y: 65, z: -2 },
       clicks: { use: { mode: 'interval', interval: 4, offhand: false } },
     });
+    assert.equal('eyeHeight' in parsedPreset || 'targetBlock' in parsedPreset, false);
     assert.equal((await ctrl.applyPreset(parsedPreset)).ok, true);
 
     // Pause -> resume must advance controlEpoch by exactly +1 for possess auto-resume verification.
@@ -5797,5 +5798,323 @@ test('v1.1.4 retains v1.1.3 authorization epoch fields for possess handoff and a
     assert.equal(peer.leaseDeadline, undefined);
   } finally {
     ctrl.dispose();
+  }
+});
+
+test('睡眠阻断单次、周期和授权恢复，保留原计划，醒来只允许人工续上', async (t) => {
+  for (const state of ['flag', 'pose', 'mixed', 'event', 'metadata', 'bed']) {
+    const mock = createMockBot({ heldItem: { name: 'apple' } });
+    const client = Object.assign(new EventEmitter(), mock.raw._client);
+    Object.assign(mock.raw, { _client: client });
+    const { controller: c, store } = recoveryFixture(createMemoryReconnectStore(), mock);
+    t.after(() => c.dispose());
+    assert.ok(c.start('use', 'interval', 1).ok);
+    assert.ok(c.start('attack', 'interval', 1).ok);
+    mock.raw.emit('entitySleep', { id: 42 });
+    assert.equal(c.isActive(), true);
+    if (state === 'flag') Object.assign(mock.raw, { isSleeping: true });
+    if (state === 'event') mock.raw.emit('entitySleep', mock.raw.entity);
+    if (state === 'pose' || state === 'mixed')
+      Object.assign(mock.raw.entity, { metadata: { 6: state === 'pose' ? 2 : 'SlEePiNg' } });
+    if (state === 'metadata' || state === 'bed') {
+      Object.assign(mock.raw.registry, {
+        entitiesByName: { player: { metadataKeys: ['pose', 'sleeping_pos'] } },
+      });
+      client.emit('entity_metadata', {
+        entityId: mock.raw.entity.id,
+        metadata: [
+          ...(state === 'metadata' ? [{ key: 0, value: 'SLEEPING' }] : []),
+          { key: 1, value: state === 'metadata' ? null : { x: 5, y: 65, z: 5 } },
+        ],
+      });
+    }
+    await c.stepTickForTest();
+    assert.equal(c.isActive(), false, state);
+    assert.ok(c.status().stoppedPlan?.attack && c.status().stoppedPlan?.use, state);
+    assert.equal(store.load('shared-key'), null);
+    assert.match(c.executeOnce('use').message, /睡眠/);
+    assert.equal(c.executeOnce('attack').ok, false);
+    assert.equal(c.startArmorStand(1).ok, false);
+    assert.equal(c.start('use', 'interval', 1).ok, false);
+    assert.equal((await c.resumeStopped()).ok, false);
+    assert.equal(
+      mock.activates.length + mock.attacks.length + mock.packets.length + mock.swings.length,
+      0,
+    );
+    mock.raw.emit('entityWake', mock.raw.entity);
+    await c.stepTickForTest();
+    assert.equal(c.isActive(), false);
+    assert.ok((await c.resumeStopped()).ok);
+    await c.stepTickForTest();
+    assert.deepEqual(mock.activates, [false]);
+    mock.raw.emit('entitySleep', mock.raw.entity);
+    assert.equal(mock.getDeactivates(), 1);
+    assert.equal(c.isActive(), false);
+    c.dispose();
+    assert.equal(
+      mock.raw.listenerCount('entitySleep') +
+        mock.raw.listenerCount('entityWake') +
+        client.listenerCount('entity_metadata'),
+      0,
+    );
+  }
+});
+
+test('转头、装备和获取动作锁途中入睡均中止，不把未确认操作转为活动计划', async (t) => {
+  for (const phase of ['resume', 'approval', 'reconnect', 'equip', 'lock', 'target']) {
+    const item = { name: 'diamond_sword', count: 1 };
+    const mock = createMockBot({ heldItem: item, inventoryItems: [item] });
+    const sleep = () => {
+      mock.raw.emit('entitySleep', mock.raw.entity);
+    };
+    const ac = new AbortController();
+    const store = createMemoryReconnectStore();
+    const c = new ClickController({
+      bot: mock.bot,
+      signal: ac.signal,
+      reconnectKey: 'sleep',
+      reconnectStore: store,
+      reconnectDelayMs: 0,
+      requireRecoveryApproval: true,
+      leaseProbeMs: 0,
+      fallbackTickMs: 0,
+      runAction: (task) => {
+        if (phase === 'lock') sleep();
+        return task(ac.signal);
+      },
+    });
+    t.after(() => c.dispose());
+    c.handleControlReconnected();
+    if (phase === 'reconnect') {
+      store.save('sleep', {
+        dimension: 'overworld',
+        x: 0,
+        y: 64,
+        z: 0,
+        yaw: 0,
+        pitch: 0,
+        slot: 0,
+        savedAt: new Date().toISOString(),
+        clicks: { use: { mode: 'interval', interval: 1, offhand: false } },
+      });
+      Object.assign(mock.raw, { isSleeping: true });
+      await c.scheduleReconnectRecovery();
+    } else {
+      c.start('use', 'interval', 1);
+      if (phase === 'lock') await c.stepTickForTest();
+      if (phase === 'target') {
+        mock.raw.world!.raycast = () => {
+          sleep();
+          return null;
+        };
+        await c.stepTickForTest();
+      }
+      if (phase === 'resume' || phase === 'approval') {
+        mock.raw.look = async () => sleep();
+        if (phase === 'resume') {
+          c.pauseAll();
+          assert.equal((await c.resumeStopped()).ok, false);
+        } else {
+          c.handleControlDisconnected();
+          assert.equal(await authorizeRecovery(c), false);
+        }
+      }
+      if (phase === 'equip') {
+        const weapon = readPresetWeapon(item)!;
+        mock.raw.heldItem = null;
+        mock.raw.equip = async () => {
+          mock.raw.heldItem = item;
+          sleep();
+        };
+        const res = await c.applyPreset({
+          dimension: 'overworld',
+          x: mock.raw.entity.position.x,
+          y: mock.raw.entity.position.y,
+          z: mock.raw.entity.position.z,
+          yaw: 0,
+          pitch: 0,
+          slot: 0,
+          weapon,
+          clicks: { use: { mode: 'interval', interval: 2, offhand: false } },
+        });
+        assert.equal(res.ok, false);
+        assert.equal(mock.looks.length, 0);
+      }
+    }
+    assert.equal(c.isActive(), false, phase);
+    assert.equal(c.status().hasStoppedPlan, true, phase);
+    assert.equal(c.status().recovering, false, phase);
+    assert.equal(mock.activates.length + mock.packets.length + mock.attacks.length, 0);
+  }
+});
+
+test('怪物转头期间消失、同 ID 替身、类型改变或离开射程均不写入已定位', async (t) => {
+  for (const mode of ['gone', 'other', 'friendly', 'far']) {
+    const target = testEntity(2, 'zombie', new TestVec3(2, 64, 0));
+    const {
+      controller: c,
+      mock,
+      store,
+    } = recoveryFixture(createMemoryReconnectStore(), createMockBot({ entities: { 2: target } }));
+    t.after(() => c.dispose());
+    mock.raw.lookAt = async () => {
+      if (mode === 'gone') delete mock.raw.entities[2];
+      if (mode === 'other') mock.raw.entities[2] = { ...target };
+      if (mode === 'friendly') target.type = 'player';
+      if (mode === 'far') target.position.x = 30;
+    };
+    assert.ok(c.startMonster(1).ok);
+    await c.stepTickForTest();
+    assert.equal(c.isActive(), false, mode);
+    assert.match(c.status().reason ?? '', /目标/);
+    assert.notEqual(store.load('shared-key')?.clicks.attack?.located, true);
+    assert.equal(mock.attacks.length, 0);
+  }
+});
+
+test('盔甲架在转头中消失时不重敲音符盒，含失联审批和人工续上', async (t) => {
+  const mock = createMockBot({
+    position: new TestVec3(0.5, 64, 0.5),
+    blocks: new Map([['0,65,-2', { name: 'note_block' }]]),
+  });
+  const { controller: c, store } = recoveryFixture(createMemoryReconnectStore(), mock);
+  t.after(() => c.dispose());
+  assert.ok(c.startArmorStand(1).ok);
+  await c.stepTickForTest();
+  assert.equal(mock.packets[0]?.name, 'block_place');
+  mock.raw.entities[2] = testEntity(2, 'armor_stand', new TestVec3(2, 64, 0.5));
+  mock.raw.lookAt = async () => {
+    delete mock.raw.entities[2];
+  };
+  await c.stepTickForTest();
+  assert.equal(store.load('shared-key')?.clicks.attack?.noteTriggered, true);
+  c.handleControlDisconnected();
+  assert.ok(await authorizeRecovery(c));
+  await c.stepTickForTest();
+  c.pauseAll();
+  assert.ok((await c.resumeStopped()).ok);
+  await c.stepTickForTest();
+  assert.deepEqual(mock.attacks, []);
+  assert.equal(mock.packets.length, 1);
+});
+
+test('右键发包同步触发 end 时不清除或覆写掉线快照，不补第二个实体包', async (t) => {
+  for (const mode of ['armor', 'use', 'entity']) {
+    const blocks = new Map([['0,65,-2', { name: 'note_block' }]]);
+    const mock = createMockBot({
+      position: new TestVec3(0.5, 64, 0.5),
+      blocks,
+      useEntityHasLocation: false,
+    });
+    if (mode === 'entity')
+      mock.raw.entities[2] = testEntity(2, 'zombie', new TestVec3(0.5, 64, -0.5));
+    const { controller: c, store } = recoveryFixture(createMemoryReconnectStore(), mock);
+    t.after(() => c.dispose());
+    const write = mock.raw._client.write;
+    let captured: unknown;
+    mock.raw._client.write = (name, params) => {
+      write(name, params);
+      mock.raw.emit('end', 'socketClosed');
+      captured = store.load('shared-key');
+    };
+    if (mode === 'armor') c.startArmorStand(1);
+    else c.start('use', 'interval', 1);
+    await c.stepTickForTest();
+    assert.equal(mock.packets.length, 1);
+    assert.equal(mock.packets[0].name, mode === 'entity' ? 'use_entity' : 'block_place');
+    assert.ok(captured);
+    assert.deepEqual(store.load('shared-key'), captured);
+    if (mode === 'armor')
+      assert.equal(store.load('shared-key')?.clicks.attack?.noteTriggered, true);
+    assert.equal(mock.swings.length, 0);
+  }
+});
+
+test('只读预览与 1.1.0 普通射线同源，验收时拒绝未知区块、反向和越界交点', (t) => {
+  const mock = createMockBot({ position: new TestVec3(0.5, 64, 0.5) });
+  const { controller: c } = recoveryFixture(createMemoryReconnectStore(), mock);
+  t.after(() => c.dispose());
+  Object.assign(mock.raw.entity, { attributes: { 'generic.scale': { value: 0.25 } } });
+  const pos = new TestVec3(0, 65, -2);
+  const block = { name: 'stone', stateId: 1 };
+  mock.raw.blockAt = (p) => (Math.floor(p.z) === -2 ? block : { name: 'air', stateId: 0 });
+  const hit = { position: pos, face: 3, intersect: new TestVec3(0.5, 65.62, -1), name: 'stone' };
+  mock.raw.world!.raycast = (_eye, dir) => (dir.z < 0 ? hit : null);
+  const expected = JSON.stringify(['block', 0, 65, -2, 'stone', 1, 3, false]);
+  assert.equal(c.previewClickTarget(), expected);
+  assert.equal(c.previewClickTarget({ yaw: Math.PI, pitch: 0 }), 'miss');
+  assert.equal(mock.raw.entity.yaw, 0);
+  for (const z of [1, NaN, -2.6]) {
+    hit.intersect.z = z;
+    assert.equal(c.previewClickTarget(), null);
+  }
+  hit.intersect.z = -1;
+  mock.raw.blockAt = (p) => (Math.floor(p.z) === -1 ? null : block);
+  assert.equal(c.previewClickTarget(), null);
+  assert.equal(mock.packets.length + mock.looks.length + mock.swings.length, 0);
+  assert.ok(c.executeOnce('use').ok);
+  assert.equal(mock.packets[0].name, 'block_place');
+  assert.equal(mock.packets[0].data.location, pos);
+});
+
+test('交还后首包保护不因控制断联、进程重读或校验回调异常而消失', async (t) => {
+  for (const mode of ['disconnect', 'reopen', 'throw', 'defer', 'success']) {
+    const mock = createMockBot({ heldItem: mode === 'defer' ? null : { name: 'apple' } });
+    mock.raw.blockAt = () => ({ name: 'air' });
+    const { controller: c, store } = recoveryFixture(createMemoryReconnectStore(), mock);
+    t.after(() => c.dispose());
+    c.start('use', 'interval', 1);
+    c.pauseAll();
+    let checks = 0;
+    assert.ok(
+      (
+        await c.resumeStopped(undefined, {
+          expectedTarget: 'miss',
+          reach: 3,
+          verify: (t) => {
+            checks++;
+            if (mode === 'throw') throw new Error('disposed');
+            return t === 'miss' && checks === 1;
+          },
+        })
+      ).ok,
+    );
+    assert.equal(store.load('shared-key')?.requiresManualReview, true);
+    if (mode === 'reopen') {
+      mock.raw.emit('end', 'socketClosed');
+      const dir = mkdtempSync(join(tmpdir(), 'clicks-first-packet-'));
+      t.after(() => rmSync(dir, { recursive: true, force: true }));
+      createFileReconnectStore(dir).save('shared-key', store.load('shared-key')!);
+      const next = recoveryFixture(createFileReconnectStore(dir));
+      t.after(() => next.controller.dispose());
+      await next.controller.scheduleReconnectRecovery();
+      assert.match(next.controller.status().reason, /首次点击/);
+      assert.ok(next.controller.status().hasStoppedPlan);
+      assert.equal(next.controller.isActive(), false);
+      assert.equal(next.controller.getRecoveryToken(), null);
+    } else if (mode === 'disconnect') {
+      c.handleControlDisconnected();
+      c.handleControlReconnected();
+      assert.equal(c.getRecoveryToken(), null);
+      assert.ok(c.status().hasStoppedPlan);
+    } else {
+      await c.stepTickForTest();
+      if (mode === 'success') {
+        assert.equal(store.load('shared-key')?.requiresManualReview, undefined);
+        await c.stepTickForTest();
+        assert.equal(checks, 1);
+        assert.deepEqual(mock.activates, [false, false]);
+        continue;
+      }
+      if (mode === 'defer') {
+        assert.equal(mock.activates.length, 0);
+        mock.raw.heldItem = { name: 'apple' };
+        await c.stepTickForTest();
+        assert.equal(checks, 2);
+      }
+      assert.ok(c.status().hasStoppedPlan);
+    }
+    assert.equal(c.isActive(), false);
+    assert.equal(mock.activates.length + mock.packets.length, 0);
   }
 });

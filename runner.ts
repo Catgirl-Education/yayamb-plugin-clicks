@@ -145,6 +145,7 @@ export type ClicksRunnerService = Pick<
   | 'isActive'
   | 'pauseAll'
   | 'cancelAll'
+  | 'previewClickTarget'
   | 'resumeStopped'
   | 'capturePreset'
   | 'readHeldWeapon'

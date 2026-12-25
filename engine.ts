@@ -19,7 +19,13 @@ import {
   type RunnerClickCommand,
   type SavedClickPlanSummary,
 } from './model.js';
-import { getEyePosition, targetAtCrosshair, type ClickEntity, type ClickTarget } from './target.js';
+import {
+  clickTargetSignature,
+  getEyePosition,
+  targetAtCrosshair,
+  type ClickEntity,
+  type ClickTarget,
+} from './target.js';
 import {
   isPresetWeapon,
   matchesPresetWeapon,
@@ -35,11 +41,20 @@ import {
 
 type RunAction = <T>(task: (signal: AbortSignal) => Promise<T>) => Promise<T>;
 
+// 仅供进程内的 possess 使用，不经 Web、命令输入或存档传递回调。
+type PossessHandoff = {
+  expectedTarget: string;
+  reach: number;
+  verify: (actual: string | null) => boolean;
+};
+
 type InternalAction = {
   mode: ClickMode;
   interval: number;
   remaining: number;
   offhand: boolean;
+  firstClick?: PossessHandoff;
+  sendingNote?: boolean;
   armorStand?: boolean;
   noteTriggered?: boolean;
   monster?: ClickEntity | true;
@@ -157,6 +172,7 @@ export class ClickController {
   private stoppedPlan: SavedClickPlanSummary | null = null;
   private stoppedPlanEpoch = 0;
   private sessionEpoch = 0;
+  private sleepSignal?: boolean;
   private controlEpoch = 0;
   private anchorSpot: { dimension: string; x: number; y: number; z: number } | null = null;
   private anchorLook: { yaw: number; pitch: number } | null = null;
@@ -219,6 +235,7 @@ export class ClickController {
     this.requireRecoveryApproval = options.requireRecoveryApproval ?? false;
     // 首次挂载可能恰好在本轮 IPC 之后。宽限一轮租约，但没有收到完整帧前不签发挑战。
     if (this.requireRecoveryApproval) this.armLeaseWatchdog();
+    this.watchSleep(true);
     this.bot.on('death', this.onLifeChanged);
     this.bot.on('respawn', this.onLifeChanged);
     this.signal.addEventListener('abort', this.onAbort, { once: true });
@@ -280,6 +297,136 @@ export class ClickController {
 
   isActive(): boolean {
     return Boolean(this.actions.attack || this.actions.use);
+  }
+
+  /** 只读预览。指定朝向只用于检查原视线，不修改 Bot 或改变普通点击的选取规则。 */
+  previewClickTarget(look?: { yaw: number; pitch: number }): string | null {
+    if (
+      this.sessionEnded ||
+      this.suspended ||
+      this.isRuntimeLiteMode() ||
+      this.sleeping() ||
+      !Number.isFinite((look ?? this.bot.entity)?.yaw) ||
+      !Number.isFinite((look ?? this.bot.entity)?.pitch)
+    )
+      return null;
+    try {
+      const target = targetAtCrosshair(this.bot, this.reach, undefined, false, look);
+      return clickTargetSignature(this.bot, this.reach, target, look);
+    } catch {
+      return null;
+    }
+  }
+
+  private get awaitingFirstClick(): boolean {
+    return Boolean(this.actions.attack?.firstClick || this.actions.use?.firstClick);
+  }
+
+  private periodicTarget(action: InternalAction): ClickTarget | null {
+    if (!action.firstClick) return targetAtCrosshair(this.bot, this.reach);
+    let target: ClickTarget | null = null;
+    try {
+      target = targetAtCrosshair(this.bot, this.reach);
+    } catch {
+      // 未加载或异常交点必须保留人工暂停记录，不能按 miss 使用物品。
+    }
+    return this.confirmFirstClick(action, target) ? target : null;
+  }
+
+  private confirmFirstClick(action: InternalAction, target: ClickTarget | null): boolean {
+    const guard = action.firstClick;
+    if (!guard) return true;
+    try {
+      const signature =
+        target && this.reach === guard.reach && this.anchorSpot && this.atSpot(this.anchorSpot)
+          ? clickTargetSignature(this.bot, this.reach, target)
+          : null;
+      if (guard.verify(signature) && signature !== null && signature === guard.expectedTarget)
+        return true;
+    } catch {
+      // 插件卸载、区块读取异常等情况都不能放行首包。
+    }
+    if (!this.sessionEnded && (this.actions.use === action || this.actions.attack === action)) {
+      this.pauseAll();
+      this.reason = '附身交还后首次点击前位置、目标、物品或授权已变化，已暂停，请人工核对';
+      this.trace?.('[clicks] ' + this.reason);
+    }
+    return false;
+  }
+
+  private finishFirstClick(action: InternalAction): void {
+    if (
+      !action.firstClick ||
+      this.sessionEnded ||
+      (this.actions.use !== action && this.actions.attack !== action)
+    )
+      return;
+    delete action.firstClick;
+    if (!this.awaitingFirstClick) this.syncRunningSnapshot(true);
+  }
+
+  private watchSleep(enable: boolean): void {
+    const method = enable ? 'on' : 'off';
+    this.bot[method]('entitySleep', this.onSleep);
+    this.bot[method]('entityWake', this.onWake);
+    this.bot._client?.[method]?.('entity_metadata', this.onMetadata);
+  }
+
+  private metadataIndex(name: string, fallback: number): number {
+    const keys = (
+      this.bot.registry?.entitiesByName?.player as { metadataKeys?: string[] } | undefined
+    )?.metadataKeys;
+    const index = Array.isArray(keys) ? keys.indexOf(name) : -1;
+    return index < 0 ? fallback : index;
+  }
+
+  private sleeping(): boolean {
+    if (this.sleepSignal !== undefined) return this.sleepSignal;
+    const meta = this.bot.entity?.metadata;
+    const pose: unknown =
+      meta && typeof meta === 'object' ? meta[this.metadataIndex('pose', 6)] : undefined;
+    return (
+      pose === 2 ||
+      (typeof pose === 'string' && pose.toLowerCase() === 'sleeping') ||
+      Boolean(this.bot.isSleeping)
+    );
+  }
+
+  private readonly onSleep = (entity: { id: number }) => {
+    if (!entity || entity.id !== this.bot.entity?.id) return;
+    this.sleepSignal = true;
+    this.pauseForSleep();
+  };
+
+  private readonly onWake = (entity: { id: number }) => {
+    if (entity && entity.id === this.bot.entity?.id) this.sleepSignal = false;
+  };
+
+  private readonly onMetadata = (packet: {
+    entityId: number;
+    metadata?: { key: number; value: unknown }[];
+  }) => {
+    if (packet.entityId !== this.bot.entity?.id || !Array.isArray(packet.metadata)) return;
+    const raw = packet.metadata.find((e) => e?.key === this.metadataIndex('pose', 6))?.value;
+    const pose = typeof raw === 'string' ? raw.toLowerCase() : raw;
+    const bed = packet.metadata.find((e) => e?.key === this.metadataIndex('sleeping_pos', 14));
+    // 同包显式姿态优先；仅在缺少姿态时使用床位置增量。
+    if (pose === 2 || pose === 'sleeping') this.onSleep(this.bot.entity);
+    else if (pose != null || (bed && bed.value == null)) this.onWake(this.bot.entity);
+    else if (bed?.value) this.onSleep(this.bot.entity);
+  };
+
+  private pauseForSleep(): boolean {
+    if (!this.sleeping()) return false;
+    if (
+      !this.sessionEnded &&
+      (this.isActive() || this.pendingReconnect || this.transition || this.ownUse)
+    ) {
+      this.pauseAll();
+      this.reason = 'Bot 正在睡眠，已暂停左右键，请起床后手动续上';
+      this.trace?.('[clicks] ' + this.reason);
+    }
+    return true;
   }
 
   private isRuntimeLiteMode(): boolean {
@@ -381,6 +528,7 @@ export class ClickController {
     if (this.requireRecoveryApproval && this.leaseDeadline === undefined)
       return '尚未收到完整控端心跳，请稍后再试';
     if (!this.bot.entity?.position) return 'Bot 尚未完全进入世界';
+    if (this.pauseForSleep()) return 'Bot 正在睡眠，请起床后手动续上';
     if (this.isRuntimeLiteMode()) {
       return '当前 Bot 已开启轻量挂机模式（缺少地形与射线能力），请关闭轻量模式并重启 Bot 后再使用左右键插件';
     }
@@ -411,6 +559,8 @@ export class ClickController {
       this.releaseUse();
       if (button === 'attack') {
         const target = targetAtCrosshair(this.bot, this.reach);
+        if (this.pauseForSleep())
+          return { ok: false, message: 'Bot 正在睡眠，请先起床', status: this.status() };
         if (target.kind === 'entity') {
           this.bot.attack(target.entity);
           const name = target.entity.username || target.entity.name || '实体';
@@ -431,6 +581,8 @@ export class ClickController {
 
       const target = targetAtCrosshair(this.bot, this.reach);
       const handLabel = offhand ? '副手' : '主手';
+      if (this.pauseForSleep())
+        return { ok: false, message: 'Bot 正在睡眠，请先起床', status: this.status() };
       const triggered = this.performUse(target, offhand);
       if (!this.pendingReconnect) this.reason = '';
       if (this.ownUse) this.ensureAttached();
@@ -779,7 +931,10 @@ export class ClickController {
     return { ok: false, message: baseMessage, status: this.status() };
   }
 
-  async resumeStopped(taskSignal?: AbortSignal): Promise<ClickActionResult> {
+  async resumeStopped(
+    taskSignal?: AbortSignal,
+    handoff?: PossessHandoff,
+  ): Promise<ClickActionResult> {
     const plan = this.stoppedPlan;
     if (!plan) {
       return { ok: false, message: '没有可续上的已暂停动作', status: this.status() };
@@ -797,6 +952,20 @@ export class ClickController {
       return {
         ok: false,
         message: '已保留动作属于上一轮操作，请先暂停或取消当前操作后再续上',
+        status: this.status(),
+      };
+    }
+
+    if (
+      handoff &&
+      (this.isActive() ||
+        plan.attack?.target ||
+        this.previewClickTarget(plan) !== handoff.expectedTarget ||
+        this.reach !== handoff.reach)
+    ) {
+      return {
+        ok: false,
+        message: '无法确认附身交还的原目标，请人工核对后续上',
         status: this.status(),
       };
     }
@@ -829,6 +998,7 @@ export class ClickController {
 
     const canStillResume = (): boolean =>
       this.ownsTransition(transition) &&
+      !this.pauseForSleep() &&
       !taskSignal?.aborted &&
       (typeof this.bot.health !== 'number' || this.bot.health > 0) &&
       this.bot.game?.gameMode !== 'spectator' &&
@@ -931,12 +1101,27 @@ export class ClickController {
         mutatedItem = true;
         this.bot.setQuickBarSlot(plan.slot);
       }
+      if (!canStillResume()) {
+        return this.stopAfterFailedTransition(
+          transition,
+          '切换槽位时状态已变化，已取消续上',
+          hadActive,
+          mutatedItem,
+          mutatedLook,
+          prevSlot,
+        );
+      }
       this.clearPendingRecoveryState();
       if (!hadActive) {
         this.sessionEpoch += 1;
       }
       const guarded = Boolean(plan.presetGuarded);
       this.restoreActions(plan);
+      if (handoff) {
+        for (const action of Object.values(this.actions)) {
+          if (action) action.firstClick = handoff;
+        }
+      }
       this.activeWeapon = this.hasWeaponBoundAction ? weapon : undefined;
       this.stoppedPlan = null;
       this.stoppedPlanEpoch = 0;
@@ -1044,7 +1229,9 @@ export class ClickController {
     }
     if (saveOrigin) {
       if (clicks.attack?.target === 'armorstand')
-        clicks.attack.noteTriggered = Boolean(this.actions.attack?.noteTriggered);
+        clicks.attack.noteTriggered = Boolean(
+          this.actions.attack?.noteTriggered || this.actions.attack?.sendingNote,
+        );
       if (clicks.attack?.target === 'monster')
         clicks.attack.located = Boolean(this.actions.attack?.located);
       for (const button of ['attack', 'use'] as const) {
@@ -1187,6 +1374,7 @@ export class ClickController {
 
     const canStillApply = (): boolean =>
       this.ownsTransition(transition) &&
+      !this.pauseForSleep() &&
       !taskSignal?.aborted &&
       (typeof this.bot.health !== 'number' || this.bot.health > 0) &&
       this.bot.game?.gameMode !== 'spectator' &&
@@ -1267,6 +1455,16 @@ export class ClickController {
         mutatedItem = true;
         this.releaseUse();
         this.bot.setQuickBarSlot(preset.slot);
+      }
+      if (!canStillApply()) {
+        return this.stopAfterFailedTransition(
+          transition,
+          '切换槽位时状态已变化，已取消预设',
+          hadActive,
+          mutatedItem,
+          mutatedLook,
+          prevSlot,
+        );
       }
       this.clearPendingRecoveryState();
       this.clearRunningActions(true);
@@ -1440,6 +1638,11 @@ export class ClickController {
     this.sessionEpoch += 1;
     this.pendingReconnect = plan;
     this.pendingRecoveryKind = 'reconnect';
+    if (this.pauseForSleep()) return;
+    if (plan.requiresManualReview) {
+      this.pausePending('附身交还后的首次点击尚未核验，请人工确认后续上');
+      return;
+    }
     const sameProcess =
       source === 'reconnect' &&
       (!this.requireRecoveryApproval ||
@@ -1553,7 +1756,7 @@ export class ClickController {
   ): Promise<true | void> {
     const stillOwnsRecovery = () => {
       this.checkHeartbeatGap();
-      if (!this.ownsRecovery(plan)) return false;
+      if (!this.ownsRecovery(plan) || this.pauseForSleep()) return false;
       if (actionSignal.aborted) throw new DOMException('恢复任务已中止', 'AbortError');
       if (approvalExpiresAt !== undefined && Date.now() >= approvalExpiresAt) {
         this.pausePending('装备或转头期间恢复授权已过期，请核对后手动续上');
@@ -1707,6 +1910,7 @@ export class ClickController {
       reach: this.reach,
       ...(weapon ? { weapon: { ...weapon } } : {}),
       ...(guarded ? { presetGuarded: true } : {}),
+      ...(this.awaitingFirstClick ? { requiresManualReview: true } : {}),
       ...(this.launchId !== undefined ? { launchId: this.launchId } : {}),
       ...(this.pluginEpoch !== undefined ? { pluginEpoch: this.pluginEpoch } : {}),
       savedAt: new Date().toISOString(),
@@ -1755,6 +1959,7 @@ export class ClickController {
     this.bot.off('end', this.onConnectionEnded);
     this.transition = undefined;
     this.stopHeartbeatWatch();
+    this.watchSleep(false);
     this.bot.off('death', this.onLifeChanged);
     this.bot.off('respawn', this.onLifeChanged);
     if (!this.preserveReconnectOnDispose && (this.runningSnapshot || this.pendingReconnect)) {
@@ -1909,6 +2114,7 @@ export class ClickController {
     if (this.sessionEnded) return;
     this.connectionEnded = true;
     this.stopHeartbeatWatch();
+    this.watchSleep(false);
     this.bot.off('death', this.onLifeChanged);
     this.bot.off('respawn', this.onLifeChanged);
     if (isIntentionalDisconnectReason(reason)) {
@@ -1949,6 +2155,7 @@ export class ClickController {
   };
 
   private readonly onLifeChanged = (): void => {
+    this.sleepSignal = undefined;
     if (
       this.sessionEnded ||
       (!this.isActive() && !this.pendingReconnect && !this.ownUse && !this.transition)
@@ -2060,6 +2267,13 @@ export class ClickController {
     this.stopHeartbeatWatch();
     // 即使重复 pause，也必须释放等待期间单次使用的物品。
     this.releaseUse();
+    if ((this.isActive() || this.pendingReconnect || this.transition) && this.pauseForSleep())
+      return;
+    if (this.awaitingFirstClick) {
+      this.pauseAll();
+      this.reason = '附身交还后首次点击前失联，请手动核对后续上';
+      return;
+    }
     this.controlEpoch++;
     const before = this.recoveryBefore;
     if (
@@ -2119,6 +2333,7 @@ export class ClickController {
 
   private canChallenge(): boolean {
     this.checkHeartbeatGap();
+    if (this.pendingReconnect && this.pauseForSleep()) return false;
     return (
       !this.sessionEnded &&
       !this.suspended &&
@@ -2305,6 +2520,7 @@ export class ClickController {
       this.transition
     )
       return;
+    if (this.pauseForSleep()) return;
     if (!this.isActive() && !this.ownUse) {
       this.detach();
       return;
@@ -2377,6 +2593,7 @@ export class ClickController {
         )
           return;
 
+        if (this.pauseForSleep()) return;
         this.pausedByBusy = false;
         // 单次与周期右键都在下一 tick 松手。
         this.releaseUse();
@@ -2395,7 +2612,17 @@ export class ClickController {
 
         let used = false;
         if (rightDue && right && this.actions.use === right) {
-          used = this.performUse(targetAtCrosshair(this.bot, this.reach), right.offhand);
+          const target = this.periodicTarget(right);
+          if (!target || this.pauseForSleep() || this.actions.use !== right) return;
+          used = this.performUse(target, right.offhand);
+          if (
+            this.sessionEnded ||
+            this.suspended ||
+            this.actions.use !== right ||
+            epoch !== this.controlEpoch
+          )
+            return;
+          if (used) this.finishFirstClick(right);
           if (right.mode === 'once') delete this.actions.use;
         }
 
@@ -2420,6 +2647,7 @@ export class ClickController {
                 await this.locateMonster(left, actionSignal);
               } else {
                 const target = targetAtCrosshair(this.bot, this.reach, undefined, true);
+                if (this.pauseForSleep() || this.actions.attack !== left) return;
                 if (target.kind === 'entity' && this.isMonster(target.entity)) {
                   this.bot.attack(target.entity);
                 } else {
@@ -2432,13 +2660,22 @@ export class ClickController {
               await this.attackArmorStand(left, actionSignal);
             }
           } else {
-            const target = targetAtCrosshair(this.bot, this.reach);
+            const target = this.periodicTarget(left);
+            if (!target || this.pauseForSleep() || this.actions.attack !== left) return;
             if (target.kind === 'entity') {
               this.bot.attack(target.entity);
             } else {
               // 普通左键仅攻击实体，绝不发挖掘包。
               this.bot.swingArm('right');
             }
+            if (
+              this.sessionEnded ||
+              this.suspended ||
+              this.actions.attack !== left ||
+              epoch !== this.controlEpoch
+            )
+              return;
+            this.finishFirstClick(left);
             if (left.mode === 'once') delete this.actions.attack;
           }
         }
@@ -2486,6 +2723,7 @@ export class ClickController {
       this.suspended ||
       this.checkHeartbeatGap() ||
       this.actions.attack !== action ||
+      this.pauseForSleep() ||
       actionSignal.aborted
     )
       return false;
@@ -2511,17 +2749,22 @@ export class ClickController {
             b.position.distanceTo(this.bot.entity.position as never),
         );
 
-      if (candidates.length > 0 && action.noteTriggered) {
-        action.noteTriggered = false;
-        this.syncRunningSnapshot(true);
-      }
-
       for (const entity of candidates) {
         const aim = entity.position.offset(0, entity.height / 2, 0);
         await this.bot.lookAt(aim as never, true);
         if (!this.canAutoInteract(action, actionSignal)) return;
         if (this.bot.entities[entity.id] === entity && this.armorStandInReach(entity)) {
           this.bot.attack(entity);
+          if (
+            action.noteTriggered &&
+            !this.sessionEnded &&
+            !this.suspended &&
+            this.actions.attack === action &&
+            !actionSignal.aborted
+          ) {
+            action.noteTriggered = false;
+            this.syncRunningSnapshot(true);
+          }
         }
         return;
       }
@@ -2577,6 +2820,15 @@ export class ClickController {
         return;
       }
 
+      if (
+        this.bot.entities[entity.id] !== entity ||
+        !this.isMonster(entity) ||
+        !this.entityInReach(entity)
+      ) {
+        this.stop('attack', false);
+        this.reason = '转头期间定位目标已消失或超出距离，请重新开启怪物模式';
+        return;
+      }
       action.located = true;
       action.remaining = action.interval;
       this.syncRunningSnapshot(true);
@@ -2637,7 +2889,21 @@ export class ClickController {
         hit.position.equals(candidate.position) &&
         this.bot.blockAt(candidate.position as never)?.name === 'note_block'
       ) {
-        if (this.performUse(hit, false)) {
+        // 写包可能同步触发 end。断开时按可能已敲过处理，避免丢档或下次重敲。
+        action.sendingNote = true;
+        let used: boolean;
+        try {
+          used = this.performUse(hit, false);
+        } finally {
+          delete action.sendingNote;
+        }
+        if (
+          used &&
+          !this.sessionEnded &&
+          !this.suspended &&
+          this.actions.attack === action &&
+          !actionSignal.aborted
+        ) {
           action.noteTriggered = true;
           this.syncRunningSnapshot(true);
           this.trace?.(
@@ -2689,6 +2955,10 @@ export class ClickController {
   }
 
   private performUse(target: ClickTarget, offhand: boolean): boolean {
+    const epoch = this.controlEpoch;
+    const current = () =>
+      !this.sessionEnded && !this.suspended && epoch === this.controlEpoch && !this.pauseForSleep();
+    if (!current()) return false;
     const client = getBotClient(this.bot);
     if (!client) throw new Error('游戏连接不可用');
     const hand = offhand ? 1 : 0;
@@ -2713,6 +2983,7 @@ export class ClickController {
           y: hit.y,
           z: hit.z,
         });
+        if (!current()) return true;
         client.write('use_entity', {
           target: target.entity.id,
           mouse: 0,
@@ -2720,7 +2991,7 @@ export class ClickController {
           sneaking,
         });
       }
-      this.bot.swingArm(offhand ? 'left' : 'right');
+      if (current()) this.bot.swingArm(offhand ? 'left' : 'right');
       return true;
     }
 
@@ -2740,14 +3011,17 @@ export class ClickController {
         sequence: 0,
         worldBorderHit: false,
       });
-      this.bot.swingArm(offhand ? 'left' : 'right');
+      if (current()) this.bot.swingArm(offhand ? 'left' : 'right');
       return true;
     }
 
     const item = offhand ? this.bot.inventory?.slots?.[45] : this.bot.heldItem;
     if (!item) return false;
     this.bot.activateItem(offhand);
-    this.ownUse = true;
+    if (!this.sessionEnded) {
+      this.ownUse = true;
+      if (!current()) this.releaseUse();
+    }
     return true;
   }
 }
