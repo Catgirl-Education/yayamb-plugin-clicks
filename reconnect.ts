@@ -9,10 +9,10 @@ import {
 } from 'node:fs';
 import { resolve } from 'node:path';
 import { z } from 'zod';
-import { presetRepeatedClicksSchema, presetViewShape, presetWeaponSchema } from './model.js';
-import type { SavedRepeatedClicks, PresetView, PresetWeapon } from './shared.js';
+import { presetRepeatedClicksSchema, presetWeaponSchema } from './model.js';
+import type { SavedRepeatedClicks, PresetWeapon } from './shared.js';
 
-export type ReconnectRecoveryPlan = PresetView & {
+export type ReconnectRecoveryPlan = {
   clicks: SavedRepeatedClicks;
   dimension: string;
   x: number;
@@ -56,7 +56,6 @@ const savedClicksSchema = z
 
 const reconnectRecoveryPlanSchema = z
   .object({
-    ...presetViewShape,
     clicks: savedClicksSchema,
     dimension: z.string().min(1),
     x: z.number().finite(),

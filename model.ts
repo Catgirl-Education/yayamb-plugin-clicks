@@ -50,15 +50,7 @@ export const presetRepeatedClicksSchema = z
   })
   .refine((v) => Boolean(v.attack || v.use), '预设至少需要包含一种周期左右键动作');
 
-export const presetViewShape = {
-  eyeHeight: z.number().finite().positive().optional(),
-  targetBlock: z
-    .object({ x: z.number().int(), y: z.number().int(), z: z.number().int() })
-    .optional(),
-};
-
 export const clickPresetDataSchema = z.object({
-  ...presetViewShape,
   dimension: z.string().min(1),
   x: z.number().finite(),
   y: z.number().finite(),

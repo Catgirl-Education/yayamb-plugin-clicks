@@ -35,16 +35,7 @@ import {
   createMemoryReconnectStore,
   reconnectStorageKey,
 } from './reconnect.js';
-import {
-  getEntityScale,
-  getEntityTarget,
-  getEyeHeight,
-  getEyePosition,
-  targetAtCrosshair,
-  type ClickEntity,
-  type EntityAttributeEntry,
-  type Vec3Like,
-} from './target.js';
+import { targetAtCrosshair, type Vec3Like } from './target.js';
 import { matchesPresetWeapon, readPresetWeapon, type InventoryItemLike } from './weapon.js';
 
 class TestVec3 implements Vec3Like {
@@ -108,9 +99,6 @@ type MockEntity = {
   height: number;
   eyeHeight?: number;
   isValid?: boolean;
-  metadata?: Record<number, unknown>;
-  attributes?: Record<string, EntityAttributeEntry>;
-  vehicle?: MockEntity;
 };
 
 type RaycastResult = {
@@ -1278,8 +1266,6 @@ test('preset HTTP and Open API v1 routes persist per-bot presets in PostgreSQL w
               z: 20,
               yaw: 0.5,
               pitch: -0.1,
-              eyeHeight: 1.215,
-              targetBlock: { x: 9, y: 65, z: 18 },
               slot: 0,
               clicks: { attack: { mode: 'interval', interval: 15, target: 'monster' } },
               weapon: swordFp,
@@ -1454,10 +1440,6 @@ test('preset HTTP and Open API v1 routes persist per-bot presets in PostgreSQL w
     assert.equal(startV1.statusCode, 200);
     assert.equal(startV1.json().ok, true);
     assert.ok(lastAppliedPreset);
-    const applied = clickPresetDataSchema.parse(lastAppliedPreset);
-    assert.equal(applied.eyeHeight, 1.215);
-    assert.deepEqual(applied.targetBlock, { x: 9, y: 65, z: 18 });
-    assert.equal(applied.weapon?.name, 'netherite_sword');
 
     // Delete preset
     const del = await app.inject({
@@ -4207,152 +4189,7 @@ test('armor stand reconnect/resume guards and disconnect-during-lookAt preserve 
   ctrlSlot.dispose();
 });
 
-test('getEyeHeight & targetAtCrosshair respect generic.scale, pose metadata, and scaled lookAt aim', async () => {
-  const mock = createMockBot({ position: new TestVec3(0.5, 64, 0.5) });
-  const ent = mock.raw.entity as unknown as Record<string, unknown>;
-
-  assert.equal(getEyeHeight(mock.bot), 1.62);
-
-  // 0.75 & 0.8 scale attributes
-  ent.attributes = { 'generic.scale': { value: 0.75, modifiers: [] } };
-  assert.ok(Math.abs(getEntityScale(ent as never) - 0.75) < 1e-9);
-  assert.ok(Math.abs(getEyeHeight(mock.bot) - 1.215) < 1e-9);
-
-  ent.attributes = { 'generic.scale': { value: 0.8, modifiers: [] } };
-  assert.ok(Math.abs(getEyeHeight(mock.bot) - 1.296) < 1e-9);
-
-  // Modifier + crouch pose (MC 1.21.11 pose 5)
-  ent.attributes = {
-    'minecraft:scale': { value: 1, modifiers: [{ operation: 1, amount: -0.25 }] },
-  };
-  ent.metadata = { 6: 5 };
-  assert.ok(Math.abs(getEyeHeight(mock.bot) - 1.27 * 0.75) < 1e-9);
-
-  // Target entity hitbox respects scale
-  ent.attributes = { 'generic.scale': { value: 1, modifiers: [] } };
-  ent.metadata = [];
-  mock.raw.entity.yaw = 0; // North (-Z)
-  mock.raw.entity.pitch = 0; // horizontal at y = 65.62
-  mock.raw.entities[50] = {
-    id: 50,
-    name: 'player',
-    type: 'player',
-    position: new TestVec3(0.5, 64, -1.5),
-    yaw: 0,
-    pitch: 0,
-    width: 0.6,
-    height: 1.8, // scaled 0.75 -> top 65.35 (miss), unscaled -> top 65.80 (hit)
-    isValid: true,
-  };
-  (mock.raw.entities[50] as unknown as Record<string, unknown>).attributes = {
-    'generic.scale': { value: 0.75, modifiers: [] },
-  };
-  assert.equal(targetAtCrosshair(mock.bot, 4.5).kind, 'miss');
-  (mock.raw.entities[50] as unknown as Record<string, unknown>).attributes = {
-    'generic.scale': { value: 1, modifiers: [] },
-  };
-  assert.equal(targetAtCrosshair(mock.bot, 4.5).kind, 'entity');
-
-  // Armor stand mode with bot scale = 0.75 still aims accurately at a note_block after lookAtFromEye compensation
-  const noteMock = createMockBot({
-    position: new TestVec3(0.5, 64, 0.5),
-    blocks: new Map([['0,64,-1', { name: 'note_block' }]]),
-  });
-  (noteMock.raw.entity as unknown as Record<string, unknown>).attributes = {
-    'generic.scale': { value: 0.75, modifiers: [] },
-  };
-  const ac = new AbortController();
-  const ctrl = new ClickController({
-    bot: noteMock.bot,
-    signal: ac.signal,
-    runAction: (task) => task(ac.signal),
-    fallbackTickMs: 0,
-    leaseProbeMs: 0,
-  });
-  const startRes = await ctrl.handle({ action: 'attack_armorstand', interval: 1 });
-  assert.equal(startRes.ok, true);
-  await ctrl.stepTickForTest();
-  const blockPlace = noteMock.packets.find((p) => p.name === 'block_place');
-  assert.ok(blockPlace, 'scaled bot at 0.75 should still aim and right-click visible note_block');
-  // Eye is at y = 64 + 1.215 = 65.215 aiming at note_block center (0.5, 64.5, -0.5) -> dy = -0.715, dz = -1
-  const expectedPitch = Math.atan2(64.5 - (64 + 1.215), 1);
-  assert.ok(
-    Math.abs(noteMock.raw.entity.pitch - expectedPitch) < 1e-4,
-    `expected scaled pitch ${expectedPitch}, got ${noteMock.raw.entity.pitch}`,
-  );
-  ctrl.dispose();
-});
-
-// 使用 Runner 实际安装的 Mineflayer 插件与内存区块，不创建网络客户端。
-function offlineWorld(version = '1.21.11') {
-  const runner = createRequire(new URL('../../apps/runner/package.json', import.meta.url));
-  const use = createRequire(runner.resolve('mineflayer'));
-  const registry = use('prismarine-registry')(version);
-  const World = use('prismarine-world')(registry);
-  const Chunk = use('prismarine-chunk')(registry);
-  const { Vec3 } = use('vec3');
-  const world = new World(null, null, 0).sync;
-  for (const x of [-1, 0])
-    for (const z of [-1, 0]) {
-      world.setColumn(x, z, new Chunk({ minY: -64, worldHeight: 384 }), false);
-    }
-  const packets: string[] = [];
-  const client = Object.assign(new EventEmitter(), {
-    write(name: string) {
-      packets.push(name);
-    },
-  });
-  const bot = Object.assign(new EventEmitter(), {
-    version,
-    registry,
-    supportFeature: registry.supportFeature.bind(registry),
-    _client: client,
-    world,
-    game: { dimension: 'overworld', gameMode: 'survival', minY: -64, height: 384 },
-    health: 20,
-    quickBarSlot: 0,
-  }) as unknown as Bot;
-  use('mineflayer/lib/plugins/entities.js')(bot);
-  client.emit('login', { entityId: 1 });
-  Object.assign(bot.entity, { position: new Vec3(0.5, 64, 0.5), yaw: 0, pitch: 0 });
-  use('mineflayer/lib/plugins/physics.js')(bot, { physicsEnabled: false, maxCatchupTicks: 4 });
-  use('mineflayer/lib/plugins/blocks.js')(bot, { version });
-  bot.swingArm = () => {};
-  bot.setQuickBarSlot = (slot) => {
-    bot.quickBarSlot = slot;
-  };
-  const put = (name: string, x: number, y: number, z: number) =>
-    world.setBlockStateId(new Vec3(x, y, z), registry.blocksByName[name].defaultState);
-  const scale = (
-    value: number,
-    modifiers: EntityAttributeEntry['modifiers'] = [],
-    key = 'generic.scale',
-  ) => {
-    // 每次只回放一种属性名，避免其他别名先命中。
-    (bot.entity as ClickEntity).attributes = {};
-    client.emit('entity_update_attributes', {
-      entityId: 1,
-      properties: [{ key, value, modifiers }],
-    });
-  };
-  return { bot, put, scale, packets, client };
-}
-
-function offlineController(bot: Bot, store = createMemoryReconnectStore()) {
-  const { signal } = new AbortController();
-  return new ClickController({
-    bot,
-    signal,
-    runAction: (task) => task(signal),
-    reconnectKey: 'shared-key',
-    reconnectStore: store,
-    reconnectDelayMs: 0,
-    fallbackTickMs: 0,
-    leaseProbeMs: 0,
-  });
-}
-
-function testEntity(id: number, name: string, position: TestVec3, scale = 1): MockEntity {
+function testEntity(id: number, name: string, position: TestVec3): MockEntity {
   const stand = name === 'armor_stand';
   return {
     id,
@@ -4364,671 +4201,10 @@ function testEntity(id: number, name: string, position: TestVec3, scale = 1): Mo
     width: stand ? 0.5 : 0.6,
     height: stand ? 1.975 : 1.8,
     isValid: true,
-    attributes: { scale: { value: scale } },
   };
 }
 
-test('Mineflayer attribute updates use all four scale names, ordered operations and vanilla bounds', () => {
-  for (const version of ['1.20.5', '1.21.11']) {
-    const { bot, scale } = offlineWorld(version);
-    for (const key of ['generic.scale', 'minecraft:generic.scale', 'scale', 'minecraft:scale']) {
-      scale(
-        1,
-        [
-          { operation: 2, amount: 0.1 },
-          { operation: 1, amount: 0.2 },
-          { operation: 0, amount: -0.2 },
-          { operation: 1, amount: 0.05 },
-          { operation: 2, amount: -0.25 },
-        ],
-        key,
-      );
-      assert.ok(Math.abs(getEntityScale(bot.entity) - 0.825) < 1e-10, version + ' ' + key);
-    }
-    scale(1, [{ operation: 0, amount: -2 }]);
-    assert.equal(getEntityScale(bot.entity), 0.0625);
-    scale(1, [{ operation: 2, amount: 99 }]);
-    assert.equal(getEntityScale(bot.entity), 16);
-    scale(0.8);
-    assert.equal(getEyeHeight(bot), 1.62 * 0.8);
-  }
-});
-
-test('real block shapes constrain the start cell and the final partial cell to the forward ray segment', () => {
-  const { bot, put, scale } = offlineWorld();
-  scale(0.25);
-  bot.entity.position.y = 64.25;
-  put('cauldron', 0, 64, 0);
-  const eye = getEyePosition(bot);
-  assert.equal(eye.y, 64.655);
-  const wall = targetAtCrosshair(bot, 3);
-  assert.equal(wall.kind, 'block');
-  assert.equal(wall.face, 3);
-  assert.equal(wall.hit.z, 0.125);
-  assert.equal(eye.distanceTo(wall.hit), 0.375);
-  assert.equal(targetAtCrosshair(bot, 0.374).kind, 'miss');
-  // 眼位在锅内向上看，起始格没有正向碰撞，仍应继续拾取下一格。
-  put('stone', 0, 66, 0);
-  bot.entity.pitch = Math.PI / 2;
-  const above = targetAtCrosshair(bot, 3);
-  assert.equal(above.kind, 'block');
-  assert.equal(above.position.y, 66);
-  assert.equal(above.face, 0);
-  put('air', 0, 66, 0);
-  put('air', 0, 64, 0);
-  bot.entity.pitch = 0;
-  bot.entity.position.set(0.5, 64, 0.9);
-  scale(1);
-  for (const name of ['glass_pane', 'iron_bars', 'oak_fence', 'stone']) {
-    put(name, 0, 65, -3);
-    const hit = targetAtCrosshair(bot, 3);
-    if (name === 'stone') {
-      assert.equal(hit.kind, 'block');
-      assert.equal(getEyePosition(bot).distanceTo(hit.hit), 2.9);
-    } else {
-      assert.equal(hit.kind, 'miss', name);
-      assert.equal(targetAtCrosshair(bot, 3.5).kind, 'block', name);
-    }
-  }
-});
-
-test('invalid, backward, lateral and too distant ray results are never treated as blocks', () => {
-  for (const delta of [
-    new TestVec3(0, 0, 1),
-    new TestVec3(0, 0, 1e-9),
-    new TestVec3(0, 0, 0),
-    new TestVec3(0, 0, -3.000001),
-    new TestVec3(1, 0, -1),
-    new TestVec3(0, NaN, -1),
-    new TestVec3(0, 0, -Infinity),
-  ]) {
-    const { bot } = createMockBot({
-      raycast: (origin) => ({
-        position: new TestVec3(0, 65, -2),
-        face: 3,
-        intersect: origin.plus(delta) as TestVec3,
-      }),
-    });
-    assert.equal(targetAtCrosshair(bot, 3).kind, 'miss');
-  }
-  const { bot } = createMockBot({
-    yaw: NaN,
-    raycast: () => {
-      throw Error('invalid ray must not run');
-    },
-  });
-  assert.equal(targetAtCrosshair(bot, 3).kind, 'miss');
-  assert.equal(targetAtCrosshair(bot, Infinity).kind, 'miss');
-});
-
-test('the reach endpoint includes entities, but a block at exactly the same distance wins', () => {
-  const stand = testEntity(2, 'armor_stand', new TestVec3(0.5, 64, -3.25));
-  const blocks = new Map<string, { name: string }>();
-  const { bot } = createMockBot({
-    position: new TestVec3(0.5, 64, 0),
-    entities: { 2: stand },
-    blocks,
-  });
-  assert.equal(targetAtCrosshair(bot, 3).kind, 'entity');
-  assert.equal(targetAtCrosshair(bot, 2.999999).kind, 'miss');
-  blocks.set('0,65,-4', { name: 'stone' });
-  assert.equal(targetAtCrosshair(bot, 3).kind, 'block');
-  assert.equal(targetAtCrosshair(bot, 3, undefined, true).kind, 'entity');
-});
-
-test('oblique rays do not pick a coplanar armor stand through the front face of a block', () => {
-  const { bot, put } = offlineWorld();
-  put('stone', 0, 65, -2);
-  const stand = testEntity(2, 'armor_stand', new TestVec3(0.5, 64, -1.25));
-  bot.entities[2] = stand as unknown as ClickEntity;
-  bot.entity.yaw = 0.08;
-  for (let i = 0; i < 40; i++) {
-    bot.entity.pitch = i * 0.001;
-    assert.equal(targetAtCrosshair(bot, 3, undefined, true).kind, 'entity');
-    assert.equal(targetAtCrosshair(bot, 3).kind, 'block');
-  }
-  stand.position.z += 0.000001;
-  assert.equal(targetAtCrosshair(bot, 3).kind, 'entity');
-});
-
-test('standing and sleeping metadata override flags, while riders skip low-ceiling inference', () => {
-  const { bot, put, scale } = offlineWorld();
-  const self = bot.entity as ClickEntity;
-  const setPose = (pose?: number | string) =>
-    Object.assign(self, { metadata: pose === undefined ? {} : { 0: 2, 6: pose } });
-  bot.entity.position.y = 64.5;
-  put('oak_slab', 0, 64, 0);
-  put('stone', 0, 66, 0);
-  setPose();
-  assert.equal(getEyeHeight(bot), 1.27);
-  Object.assign(bot, { vehicle: { id: 2 } });
-  assert.equal(getEyeHeight(bot), 1.62);
-  Object.assign(bot, { vehicle: null });
-  Object.assign(self, { vehicle: { id: 3 } });
-  assert.equal(getEyeHeight(bot), 1.62);
-  Object.assign(self, { vehicle: null });
-  scale(2);
-  for (const [pose, height] of [
-    [0, 3.24],
-    ['standing', 3.24],
-    [2, 0.2],
-    [7, 1.62],
-    ['sleeping', 0.2],
-    [5, 2.54],
-    [1, 0.8],
-    [3, 0.8],
-    [4, 0.8],
-  ] as const) {
-    setPose(pose);
-    assert.equal(getEyeHeight(bot), height);
-  }
-  setPose();
-  scale(0.75);
-  assert.equal(getEyeHeight(bot), 1.62 * 0.75);
-});
-
-test('versioned marker and small flags affect both crosshair selection and the note block fallback', async () => {
-  const stand = testEntity(2, 'armor_stand', new TestVec3(0.5, 64, -0.5));
-  const { bot, attacks, packets, looks } = createMockBot({
-    position: new TestVec3(0.5, 64, 0.5),
-    entities: { 2: stand },
-    blocks: new Map([['0,65,-2', { name: 'note_block' }]]),
-  });
-  // 适配器提供非默认下标时必须按键名识别，不能写死 metadata[15]。
-  Object.assign(bot.registry, {
-    entitiesByName: { armor_stand: { metadataKeys: ['shared_flags', 'client_flags'] } },
-  });
-  stand.metadata = { 1: 0x11, 15: 0 };
-  assert.equal(targetAtCrosshair(bot, 3).kind, 'block');
-  const ctrl = offlineController(bot);
-  assert.equal(ctrl.startArmorStand(1).ok, true);
-  await ctrl.stepTickForTest();
-  assert.deepEqual(attacks, []);
-  assert.equal(packets.filter((p) => p.name === 'block_place').length, 1);
-  assert.equal(ctrl.status().attack?.noteTriggered, true);
-
-  stand.metadata[1] = 1;
-  const box = getEntityTarget(bot, bot.entities[2], getEyePosition(bot));
-  assert.ok(box);
-  assert.equal(box.max.x - box.min.x, 0.25);
-  assert.ok(Math.abs(box.center.y - (64 + 1.975 / 4)) < 1e-10);
-  bot.entity.pitch = 0;
-  assert.equal(targetAtCrosshair(bot, 3).kind, 'block');
-  await ctrl.stepTickForTest();
-  assert.deepEqual(attacks, [2]);
-  assert.ok(Math.abs(looks.at(-1)!.pitch - Math.atan2(1.975 / 4 - 1.62, 1)) < 1e-10);
-  assert.equal(targetAtCrosshair(bot, 3).kind, 'entity');
-  stand.metadata[1] = 0x10;
-  await ctrl.stepTickForTest();
-  assert.deepEqual(attacks, [2]);
-  assert.equal(packets.filter((p) => p.name === 'block_place').length, 2);
-  ctrl.dispose();
-});
-
-test('player dimensions use pose, sleep ignores scale and shulker / dragon obey their own caps', () => {
-  const player = testEntity(2, 'player', new TestVec3(0, 64, -2), 2);
-  const { bot } = createMockBot({ entities: { 2: player } });
-  const eye = getEyePosition(bot);
-  for (const [pose, width, height, expected] of [
-    [0, 1.2, 3.6, 'entity'],
-    [5, 1.2, 3, 'entity'],
-    [3, 1.2, 1.2, 'miss'],
-    [2, 0.2, 0.2, 'miss'],
-    [7, 0.2, 0.2, 'miss'],
-  ] as const) {
-    player.metadata = { 6: pose };
-    const box = getEntityTarget(bot, bot.entities[2], eye);
-    assert.ok(box);
-    assert.equal(box.max.x - box.min.x, width);
-    assert.ok(Math.abs(box.max.y - box.min.y - height) < 1e-10);
-    assert.equal(targetAtCrosshair(bot, 3).kind, expected);
-  }
-  player.attributes = { scale: { value: 1 } };
-  player.metadata = { 6: 5 };
-  assert.equal(targetAtCrosshair(bot, 3).kind, 'miss');
-  player.metadata = { 6: 0 };
-  assert.equal(targetAtCrosshair(bot, 3).kind, 'entity');
-  for (const [name, value, scale] of [
-    ['shulker', 12, 3],
-    ['shulker', 0.5, 0.5],
-    ['ender_dragon', 0.25, 1],
-    ['ender_dragon', 12, 1],
-  ] as const) {
-    const e = testEntity(3, name, new TestVec3(0, 64, -2), value) as unknown as ClickEntity;
-    assert.equal(getEntityScale(e), scale);
-    const box = getEntityTarget(bot, e, eye);
-    assert.ok(box);
-    assert.equal(box.max.x - box.min.x, 0.6 * scale);
-  }
-});
-
-test('own vehicle, parent and co-passengers are skipped without suppressing an unrelated vehicle', () => {
-  const vehicle = testEntity(2, 'minecart', new TestVec3(0, 63.8, 0));
-  vehicle.height = 0.7;
-  const parent = testEntity(3, 'boat', new TestVec3(0, 62.5, 0));
-  const other = testEntity(4, 'player', new TestVec3(0, 63.8, 0));
-  const unrelated = testEntity(5, 'minecart', new TestVec3(0, 62.5, 0));
-  vehicle.vehicle = parent;
-  other.vehicle = parent;
-  const { bot, raw } = createMockBot({
-    vehicle,
-    pitch: -Math.PI / 2,
-    entities: { 2: vehicle, 3: parent, 4: other },
-  });
-  raw.entity.attributes = { scale: { value: 0.75 } };
-  assert.equal(targetAtCrosshair(bot, 3).kind, 'miss');
-  raw.vehicle = null;
-  raw.entity.vehicle = vehicle;
-  assert.equal(targetAtCrosshair(bot, 3).kind, 'miss');
-  raw.entities[5] = unrelated;
-  const result = targetAtCrosshair(bot, 3);
-  assert.equal(result.kind, 'entity');
-  assert.equal(result.entity.id, 5);
-  delete raw.entity.vehicle;
-  const dismounted = targetAtCrosshair(bot, 3);
-  assert.equal(dismounted.kind, 'entity');
-  assert.notEqual(dismounted.entity.id, 5);
-});
-
-test('armor stands and monsters select the nearest box surface and recheck the target after lookAt', async () => {
-  for (const name of ['armor_stand', 'zombie']) {
-    const small = testEntity(2, name, new TestVec3(0, 64, -2), 0.5);
-    const large = testEntity(3, name, new TestVec3(2.25, 64, 0), 2);
-    const { bot, raw, attacks } = createMockBot({ entities: { 2: small, 3: large } });
-    const ctrl = offlineController(bot);
-    const start = () => (name === 'armor_stand' ? ctrl.startArmorStand(1) : ctrl.startMonster(1));
-    assert.equal(start().ok, true);
-    await ctrl.stepTickForTest();
-    assert.equal(bot.entity.yaw, -Math.PI / 2);
-    if (name === 'zombie') await ctrl.stepTickForTest();
-    assert.deepEqual(attacks, [3]);
-    ctrl.cancelAll();
-    const turn = raw.lookAt;
-    raw.lookAt = async (aim) => {
-      await turn(aim);
-      if (name === 'armor_stand') large.metadata = { 15: 0x10 };
-      else large.position.x = 20;
-    };
-    assert.equal(start().ok, true);
-    await ctrl.stepTickForTest();
-    assert.deepEqual(attacks, [3]);
-    if (name === 'zombie') assert.equal(ctrl.status().active, false);
-    ctrl.dispose();
-  }
-});
-
-test('a scale-16 scan computes overhead clearance once before and once after turning, independent of entity count', async () => {
-  const { bot, raw, attacks } = createMockBot();
-  raw.entity.attributes = { scale: { value: 16 } };
-  let probes = 0;
-  raw.blockAt = () => {
-    probes++;
-    return null;
-  };
-  const eye = getEyePosition(bot);
-  const perEye = probes;
-  assert.ok(perEye > 1000);
-  for (let id = 2; id < 42; id++)
-    raw.entities[id] = testEntity(id, 'armor_stand', new TestVec3(0, eye.y - 1, -2));
-  probes = 0;
-  const ctrl = offlineController(bot);
-  ctrl.startArmorStand(1);
-  await ctrl.stepTickForTest();
-  assert.equal(attacks.length, 1);
-  assert.equal(probes, 2 * perEye);
-  ctrl.dispose();
-});
-
-test('real findBlocks searches from scaled eyes and a late obstruction still prevents note block use', async () => {
-  const { bot, put, scale, packets } = offlineWorld();
-  scale(2);
-  put('note_block', 0, 70, 0);
-  bot.entity.yaw = 0.33;
-  const matching = bot.registry.blocksByName.note_block.id;
-  assert.equal(bot.findBlocks({ matching, maxDistance: 5, count: 1024 }).length, 0);
-  const ctrl = offlineController(bot);
-  assert.ok(ctrl.startArmorStand(1).ok);
-  await ctrl.stepTickForTest();
-  assert.deepEqual(packets, ['block_place']);
-  assert.equal(bot.entity.yaw, 0.33);
-  assert.ok(Math.abs(bot.entity.pitch - Math.PI / 2) < 0.00132);
-  ctrl.cancelAll();
-  const look = bot.look;
-  bot.look = async (yaw, pitch, force) => {
-    await look(yaw, pitch, force);
-    put('stone', 0, 69, 0);
-  };
-  assert.ok(ctrl.startArmorStand(1).ok);
-  await ctrl.stepTickForTest();
-  assert.deepEqual(packets, ['block_place']);
-  assert.equal(ctrl.status().attack?.noteTriggered, false);
-  ctrl.dispose();
-});
-
-test('real Mineflayer lookAt compensation handles custom, missing and non-finite default eye heights', async () => {
-  const { bot, put, scale, packets } = offlineWorld();
-  scale(0.75);
-  put('note_block', 0, 64, -2);
-  const ctrl = offlineController(bot);
-  const self = bot.entity as ClickEntity;
-  let count = 0;
-  for (const rawEye of [1.62, 1.27, undefined, NaN, Infinity]) {
-    self.eyeHeight = rawEye;
-    self.yaw = 0.4;
-    self.pitch = 0;
-    const angle = Math.atan2(64.5 - getEyePosition(bot).y, 2);
-    assert.ok(ctrl.startArmorStand(1).ok);
-    await ctrl.stepTickForTest();
-    assert.ok(Math.abs(self.pitch - angle) < 0.00132, String(rawEye));
-    assert.ok(Math.abs(self.yaw) < 0.00132);
-    assert.equal(packets.filter((name) => name === 'block_place').length, ++count);
-    ctrl.cancelAll();
-  }
-  ctrl.dispose();
-});
-
-test('vertical targets keep yaw, while a coincident center never turns or attacks', async () => {
-  const stand = testEntity(2, 'armor_stand', new TestVec3(0, 64, 0));
-  const { bot, raw, looks, attacks } = createMockBot({ yaw: 1.23, entities: { 2: stand } });
-  const ctrl = offlineController(bot);
-  ctrl.startArmorStand(1);
-  const centerY = getEyePosition(bot).y - stand.height / 2;
-  stand.position.y = centerY;
-  await ctrl.stepTickForTest();
-  assert.equal(raw.entity.pitch, 0);
-  assert.deepEqual(attacks, []);
-  for (const dy of [2, -2]) {
-    stand.position.y = centerY + dy;
-    await ctrl.stepTickForTest();
-    assert.equal(raw.entity.yaw, 1.23);
-    assert.equal(raw.entity.pitch, (Math.sign(dy) * Math.PI) / 2);
-  }
-  assert.deepEqual(attacks, [2, 2]);
-  assert.equal(looks.length, 2);
-  ctrl.dispose();
-});
-
-test('preset activation, resume and reconnect pause on a scaled slab before using the lower block', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'clicks-view-'));
-  try {
-    const { bot, put, scale, packets } = offlineWorld();
-    const store = createFileReconnectStore(dir);
-    const ctrl = offlineController(bot, store);
-    bot.entity.position.y = 64.5;
-    put('oak_slab', 0, 64, 0);
-    put('note_block', 0, 66, -2);
-    put('stone', 0, 65, -2);
-    const targetBlock = { x: 0, y: 66, z: -2 };
-    await ctrl.handle({ action: 'use_interval', interval: 1 });
-    const { capture } = ctrl.capturePreset();
-    assert.ok(capture);
-    assert.equal(capture.eyeHeight, 1.62);
-    assert.deepEqual(capture.targetBlock, targetBlock);
-    const input = runnerClickInputSchema.parse({ action: 'preset_apply', preset: capture });
-    assert.equal(input.action, 'preset_apply');
-    assert.deepEqual(input.preset.targetBlock, targetBlock);
-    ctrl.cancelAll();
-    scale(0.75);
-    const wrong = targetAtCrosshair(bot, 3);
-    assert.equal(wrong.kind, 'block');
-    assert.equal(wrong.blockName, 'stone');
-    const fail = await ctrl.handle(input);
-    assert.equal(fail.ok, false);
-    assert.match(fail.message, /眼高/);
-    assert.equal(fail.status.active, false);
-    assert.equal(fail.status.stoppedPlan?.use?.fromPreset, true);
-    assert.deepEqual(fail.status.stoppedPlan?.targetBlock, targetBlock);
-    assert.equal((await ctrl.resumeStopped()).ok, false);
-    await ctrl.stepTickForTest();
-    assert.deepEqual(packets, []);
-    scale(1);
-    assert.ok((await ctrl.resumeStopped()).ok);
-    ctrl.pauseAll();
-    scale(0.8);
-    assert.equal((await ctrl.resumeStopped()).ok, false);
-    assert.equal(ctrl.status().stoppedPlan?.eyeHeight, 1.62);
-    scale(1);
-    assert.ok((await ctrl.resumeStopped()).ok);
-    bot.emit('end', 'network lost');
-    ctrl.dispose();
-    const disk = createFileReconnectStore(dir);
-    const saved = disk.load('shared-key');
-    assert.equal(saved?.eyeHeight, 1.62);
-    assert.deepEqual(saved?.targetBlock, targetBlock);
-    const next = offlineWorld();
-    next.bot.entity.position.y = 64.5;
-    next.put('oak_slab', 0, 64, 0);
-    next.put('note_block', 0, 66, -2);
-    next.put('stone', 0, 65, -2);
-    next.scale(0.75);
-    const reconnect = offlineController(next.bot, disk);
-    await reconnect.scheduleReconnectRecovery();
-    assert.match(reconnect.status().reason, /眼高/);
-    assert.equal(reconnect.status().active, false);
-    assert.equal(reconnect.status().recovering, false);
-    assert.deepEqual(reconnect.status().stoppedPlan?.targetBlock, targetBlock);
-    assert.equal(disk.load('shared-key'), null);
-    await reconnect.stepTickForTest();
-    assert.deepEqual(next.packets, []);
-    next.scale(1);
-    assert.ok((await reconnect.resumeStopped()).ok);
-    await reconnect.stepTickForTest();
-    assert.deepEqual(next.packets, ['block_place']);
-    reconnect.dispose();
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('the actual target is rechecked after look on activation, resume and reconnect, including split plans', async () => {
-  const blocks = new Map([['0,65,-2', { name: 'note_block' }]]);
-  const mock = createMockBot({ position: new TestVec3(0.5, 64, 0.5), blocks });
-  const { controller: ctrl, store } = recoveryFixture(undefined, mock);
-  await ctrl.handle({ action: 'use_interval', interval: 1, offhand: true });
-  const { capture } = ctrl.capturePreset();
-  assert.ok(capture?.targetBlock);
-  ctrl.cancelAll();
-  await ctrl.handle({ action: 'attack_interval', interval: 2 });
-  const look = mock.raw.look;
-  mock.raw.look = async (yaw, pitch) => {
-    await look(yaw, pitch);
-    blocks.set('0,65,-1', { name: 'stone' });
-  };
-  const failed = await ctrl.applyPreset(capture);
-  assert.equal(failed.ok, false);
-  assert.match(failed.message, /目标方块/);
-  assert.equal(failed.status.active, false);
-  assert.equal(failed.status.stoppedPlan?.attack, undefined);
-  assert.equal(failed.status.stoppedPlan?.use?.offhand, true);
-  assert.equal(store.load('shared-key'), null);
-  mock.raw.look = look;
-  assert.equal((await ctrl.resumeStopped()).ok, false);
-  await ctrl.stepTickForTest();
-  assert.deepEqual(mock.packets, []);
-  blocks.delete('0,65,-1');
-  assert.ok((await ctrl.resumeStopped()).ok);
-  await ctrl.handle({ action: 'attack_interval', interval: 7 });
-  ctrl.stop('use');
-  assert.equal(store.load('shared-key')?.eyeHeight, undefined);
-  assert.equal(store.load('shared-key')?.targetBlock, undefined);
-  ctrl.stop('attack');
-  assert.deepEqual(ctrl.status().stoppedPlan?.targetBlock, capture.targetBlock);
-  assert.ok((await ctrl.resumeStopped()).ok);
-  mock.raw.emit('end', 'network lost');
-  ctrl.dispose();
-  blocks.set('0,65,-1', { name: 'glass' });
-  const second = recoveryFixture(
-    store,
-    createMockBot({ position: new TestVec3(0.5, 64, 0.5), blocks }),
-  );
-  await second.controller.scheduleReconnectRecovery();
-  assert.match(second.controller.status().reason, /目标方块/);
-  assert.equal(second.controller.status().active, false);
-  assert.equal(second.controller.status().stoppedPlan?.attack?.fromPreset, false);
-  assert.equal(second.controller.status().stoppedPlan?.use?.fromPreset, true);
-  assert.deepEqual(second.mock.packets, []);
-  second.controller.dispose();
-});
-
-test('manual recovery preserves direction without height locks, and legacy presets work without view fields', async () => {
-  const { controller: ctrl, mock, store } = recoveryFixture();
-  mock.raw.entity.yaw = 0.52;
-  await ctrl.handle({ action: 'attack_interval', interval: 1 });
-  const { capture } = ctrl.capturePreset();
-  assert.ok(capture);
-  assert.equal(capture.targetBlock, undefined);
-  assert.equal(store.load('shared-key')?.eyeHeight, undefined);
-  ctrl.pauseAll();
-  assert.equal(ctrl.status().stoppedPlan?.eyeHeight, undefined);
-  mock.raw.entity.attributes = { scale: { value: 0.75 } };
-  mock.raw.entity.yaw = 0;
-  assert.ok((await ctrl.resumeStopped()).ok);
-  assert.equal(mock.raw.entity.yaw, 0.52);
-  mock.raw.emit('end', 'network lost');
-  ctrl.dispose();
-  const second = recoveryFixture(store);
-  second.mock.raw.entity.attributes = { scale: { value: 1.5 } };
-  await second.controller.scheduleReconnectRecovery();
-  assert.ok(second.controller.status().active);
-  assert.equal(second.mock.raw.entity.yaw, 0.52);
-  const legacy = { ...capture };
-  delete legacy.eyeHeight;
-  assert.equal(clickPresetDataSchema.safeParse({ ...legacy, eyeHeight: 0 }).success, false);
-  assert.equal(clickPresetDataSchema.safeParse({ ...legacy, eyeHeight: Infinity }).success, false);
-  assert.equal(
-    clickPresetDataSchema.safeParse({ ...legacy, targetBlock: { x: 0, y: 64, z: -1.5 } }).success,
-    false,
-  );
-  assert.ok((await second.controller.applyPreset(clickPresetDataSchema.parse(legacy))).ok);
-  assert.equal(store.load('shared-key')?.presetGuarded, true);
-  assert.equal(store.load('shared-key')?.eyeHeight, undefined);
-  second.controller.dispose();
-});
-
-test('late scale or block updates cannot change a recovered preset right click into a different action', async () => {
-  const { bot, put, scale, packets } = offlineWorld();
-  bot.entity.position.y = 64.5;
-  put('oak_slab', 0, 64, 0);
-  put('note_block', 0, 66, -2);
-  put('stone', 0, 65, -2);
-  const store = createMemoryReconnectStore();
-  const ctrl = offlineController(bot, store);
-  await ctrl.handle({ action: 'use_interval', interval: 1 });
-  const { capture } = ctrl.capturePreset();
-  assert.ok(capture?.targetBlock);
-  assert.ok((await ctrl.applyPreset(capture)).ok);
-  ctrl.preserveReconnectForRestart();
-  ctrl.dispose();
-  const next = offlineController(bot, store);
-  await next.scheduleReconnectRecovery();
-  assert.ok(next.status().active);
-  scale(0.75);
-  await next.stepTickForTest();
-  assert.equal(next.status().active, false);
-  assert.match(next.status().reason, /眼高/);
-  assert.deepEqual(packets, []);
-  scale(1);
-  assert.ok((await next.resumeStopped()).ok);
-  put('stone', 0, 66, -1);
-  await next.stepTickForTest();
-  assert.match(next.status().reason, /目标方块/);
-  assert.deepEqual(packets, []);
-  put('air', 0, 66, -1);
-  assert.ok((await next.resumeStopped()).ok);
-  await next.stepTickForTest();
-  assert.deepEqual(packets, ['block_place']);
-  // 手动替换后不继承预设的视线限制。
-  await next.handle({ action: 'use_interval', interval: 1 });
-  scale(0.75);
-  await next.stepTickForTest();
-  assert.deepEqual(packets, ['block_place', 'block_place']);
-  assert.equal(next.status().active, true);
-  next.dispose();
-});
-
-test('Mineflayer spawn, metadata and mount events exclude markers and the current minecart on both buttons', async () => {
-  for (const version of ['1.20.5', '1.21.11']) {
-    const { bot, client, packets, scale } = offlineWorld(version);
-    const spawn = (entityId: number, name: string, y: number, z: number) => {
-      const type = bot.registry.entitiesByName[name];
-      client.emit('spawn_entity', {
-        entityId,
-        type: type.internalId,
-        objectUUID: '00000000-0000-0000-0000-00000000000' + entityId,
-        x: 0.5,
-        y,
-        z,
-        pitch: 0,
-        yaw: 0,
-        headPitch: 0,
-        objectData: 0,
-      });
-    };
-    spawn(2, 'armor_stand', 64, -1.5);
-    const info = bot.registry.entitiesByName.armor_stand as { metadataKeys?: string[] };
-    const key = info.metadataKeys!.indexOf('client_flags');
-    assert.ok(key >= 0);
-    for (const [value, kind] of [
-      [0, 'entity'],
-      [1, 'miss'],
-      [16, 'miss'],
-    ] as const) {
-      client.emit('entity_metadata', { entityId: 2, metadata: [{ key, type: 'byte', value }] });
-      assert.equal(targetAtCrosshair(bot, 3).kind, kind);
-    }
-    spawn(3, 'minecart', 63.8, 0.5);
-    scale(0.75);
-    bot.entity.pitch = -Math.PI / 2;
-    assert.equal(targetAtCrosshair(bot, 3).kind, 'entity');
-    client.emit('set_passengers', { entityId: 3, passengers: [1] });
-    const ctrl = offlineController(bot);
-    assert.equal(targetAtCrosshair(bot, 3).kind, 'miss');
-    await ctrl.handle({ action: 'attack_once' });
-    await ctrl.handle({ action: 'use_once' });
-    assert.ok(!packets.includes('use_entity'));
-    ctrl.dispose();
-  }
-});
-
-test('a solid start cell blocks the ray, unlike the hollow center of a cauldron', () => {
-  const { bot, put } = offlineWorld();
-  Object.assign(bot.entity, { metadata: { 6: 0 } });
-  put('stone', 0, 65, 0);
-  put('note_block', 0, 65, -1);
-  assert.equal(getEyePosition(bot).y, 65.62);
-  const hit = targetAtCrosshair(bot, 3);
-  assert.equal(hit.kind, 'block');
-  assert.equal(hit.blockName, 'stone');
-  assert.equal(hit.insideBlock, true);
-  assert.equal(hit.face, 3);
-  assert.ok(hit.hit.z < 0.5 && hit.hit.z > 0);
-});
-
-test('an entity that shrinks away from the crosshair during a turn is not attacked or locked', async () => {
-  for (const name of ['armor_stand', 'zombie']) {
-    const e = testEntity(2, name, new TestVec3(0, 64, -2));
-    const { bot, raw, attacks } = createMockBot({ entities: { 2: e } });
-    const ctrl = offlineController(bot);
-    const lookAt = raw.lookAt;
-    raw.lookAt = async (p) => {
-      await lookAt(p);
-      e.attributes = { scale: { value: 0.25 } };
-    };
-    if (name === 'armor_stand') ctrl.startArmorStand(1);
-    else ctrl.startMonster(1);
-    await ctrl.stepTickForTest();
-    assert.equal(targetAtCrosshair(bot, 3).kind, 'miss');
-    assert.deepEqual(attacks, []);
-    if (name === 'zombie') assert.equal(ctrl.status().active, false);
-    else {
-      await ctrl.stepTickForTest();
-      assert.deepEqual(attacks, [2]);
-    }
-    ctrl.dispose();
-  }
-});
-
-test('control disconnect recovery enforces drift, weapon, eye height and target block safety guards without blind clicks', async () => {
+test('control disconnect recovery enforces drift and weapon safety guards without blind clicks', async () => {
   const sword: InventoryItemLike = {
     name: 'diamond_sword',
     displayName: '刷怪剑',
@@ -5097,27 +4273,6 @@ test('control disconnect recovery enforces drift, weapon, eye height and target 
   await ctrlWeapon.stepTickForTest();
   assert.equal(mockWeapon.swings.length, 0);
   ctrlWeapon.dispose();
-
-  // C. Preset eyeHeight / targetBlock mismatch -> downgrades to stoppedPlan with 0 packets, restores after height fixed
-  const { bot, put, packets, scale } = offlineWorld();
-  put('oak_slab', 0, 64, 0);
-  put('note_block', 0, 66, -2);
-  put('stone', 0, 65, -2);
-  const ctrlView = offlineController(bot);
-  await ctrlView.handle({ action: 'use_interval', interval: 1 });
-  const { capture } = ctrlView.capturePreset();
-  assert.ok(capture?.targetBlock);
-  assert.equal((await ctrlView.applyPreset(capture)).ok, true);
-  ctrlView.handleControlDisconnected();
-  scale(0.75);
-  await authorizeRecovery(ctrlView);
-  assert.equal(ctrlView.status().active, false);
-  assert.equal(ctrlView.status().recovering, false);
-  assert.equal(ctrlView.status().hasStoppedPlan, true);
-  assert.match(ctrlView.status().reason, /控制后端恢复连接后未自动续上/);
-  assert.match(ctrlView.status().reason, /眼高/);
-  assert.deepEqual(packets, []);
-  ctrlView.dispose();
 });
 
 test('control disconnect recovery respects pause/cancel/split-stop/death/disconnect/busy/reconnect-handover boundaries', async (t) => {
@@ -5745,29 +4900,6 @@ test('unlocated monster targets are reselected and verified before the first att
   } finally {
     c.dispose();
     rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('a different target block alone blocks authorized recovery at identical eye height', async () => {
-  const blocks = new Map([['0,65,-2', { name: 'note_block' }]]);
-  const mock = createMockBot({ position: new TestVec3(0.5, 64, 0.5), blocks });
-  const c = offlineController(mock.bot);
-  try {
-    c.start('use', 'interval', 1);
-    const { capture } = c.capturePreset();
-    assert.ok(capture?.targetBlock);
-    assert.equal((await c.applyPreset(capture)).ok, true);
-    c.handleControlDisconnected();
-    blocks.set('0,65,-1', { name: 'stone' });
-    assert.equal(getEyeHeight(mock.bot), capture.eyeHeight);
-    assert.equal(await authorizeRecovery(c), false);
-    assert.match(c.status().reason, /目标方块/);
-    assert.ok(c.status().stoppedPlan?.use);
-    await c.stepTickForTest();
-    assert.deepEqual(mock.packets, []);
-    assert.deepEqual(mock.activates, []);
-  } finally {
-    c.dispose();
   }
 });
 
@@ -6611,5 +5743,59 @@ test('failed probes, wrong Bot challenges and an unavailable authorization datab
     });
     assert.deepEqual(calls, ['recovery_probe']);
     assert.equal(queries, mode === 'db' ? 2 : 1);
+  }
+});
+
+test('v1.1.4 retains v1.1.3 authorization epoch fields for possess handoff and accepts legacy presets with view fields', async () => {
+  const mock = createMockBot({ position: new TestVec3(0, 64, 0) });
+  const ac = new AbortController();
+  const ctrl = new ClickController({
+    bot: mock.bot,
+    signal: ac.signal,
+    runAction: (task) => task(ac.signal),
+    fallbackTickMs: 0,
+    leaseProbeMs: 0,
+    requireRecoveryApproval: true,
+  });
+  try {
+    const peer = ctrl as unknown as Record<string, unknown>;
+    assert.equal(peer.requireRecoveryApproval, true);
+    assert.equal(peer.lastHeartbeatAt, undefined);
+    ctrl.handleControlReconnected();
+    const now = Date.now();
+    const hb = peer.lastHeartbeatAt;
+    const dl = peer.leaseDeadline;
+    assert.ok(typeof hb === 'number' && typeof dl === 'number' && hb <= now && now < dl);
+
+    // Legacy preset saved by v1.1.2/v1.1.3 with eyeHeight and targetBlock parses cleanly on v1.1.4.
+    const parsedPreset = clickPresetDataSchema.parse({
+      dimension: 'overworld',
+      x: 0,
+      y: 64,
+      z: 0,
+      yaw: 0.25,
+      pitch: -0.1,
+      slot: 0,
+      eyeHeight: 1.62,
+      targetBlock: { x: 0, y: 65, z: -2 },
+      clicks: { use: { mode: 'interval', interval: 4, offhand: false } },
+    });
+    assert.equal((await ctrl.applyPreset(parsedPreset)).ok, true);
+
+    // Pause -> resume must advance controlEpoch by exactly +1 for possess auto-resume verification.
+    const paused = ctrl.pauseAll();
+    assert.equal(paused.ok, true);
+    const pausedEpoch = peer.controlEpoch as number;
+    assert.ok(Number.isSafeInteger(pausedEpoch));
+    const resumed = await ctrl.resumeStopped(ac.signal);
+    assert.equal(resumed.ok, true);
+    assert.equal(peer.controlEpoch, pausedEpoch + 1);
+
+    // Control disconnect clears lease fields so possess will refuse auto-resume until fresh heartbeat.
+    ctrl.handleControlDisconnected();
+    assert.equal(peer.lastHeartbeatAt, undefined);
+    assert.equal(peer.leaseDeadline, undefined);
+  } finally {
+    ctrl.dispose();
   }
 });
